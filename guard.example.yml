@@ -1,0 +1,16 @@
+# ByteLatch reference policy — see specs/02-policy-schema.md
+version: "0.1"
+
+block:
+  words:
+    - "DROP TABLE"
+    - "rm -rf"
+    - "password"
+  case_sensitive: false
+  normalize_whitespace: true
+  word_boundary: none
+
+request_overrides:
+  allow_opt_out: false
+
+on_dead_end: eos

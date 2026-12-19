@@ -1,0 +1,262 @@
+"""v0.4 Zero-Sync Telemetry Exporter (Python `logging` + OpenTelemetry API + Prometheus).
+
+Follows standard OSS Python library conventions:
+  1. Attaches `logging.NullHandler()` to `logging.getLogger("bytelatch")` so
+     events automatically propagate into the host agent's log stream (e.g. AWS
+     CloudWatch Logs) without forcing console handlers.
+  2. Optional `file_path` writes JSONL audit records to a separate local file.
+  3. Automatically emits standard OpenTelemetry API spans & counters when
+     `opentelemetry-api` is installed and configured by the host application
+     (ADOT / CloudWatch Agent, X-Ray, Datadog, Grafana) — zero-cost no-op otherwise.
+  4. Drains the Rust lock-free ring buffer on a background daemon thread every
+     25-50 ms so the per-token decode hot path never blocks on I/O.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from bytelatch._rust import LgTelemetryCounters, LgTelemetryEvent, RustGuard
+
+logger = logging.getLogger("bytelatch")
+logger.addHandler(logging.NullHandler())
+
+_KIND_NAMES: dict[int, str] = {
+    1: "top1_blocked",
+    2: "dead_end",
+    3: "entropy_trip",
+    4: "choreo_unlock",
+    5: "choreo_lock",
+}
+
+_UNLOCK_SOURCES: dict[int, str] = {
+    0: "output",
+    1: "prompt",
+    2: "external",
+}
+
+
+@dataclass(frozen=True)
+class TelemetryEvent:
+    """Structured safety event drained from the Rust lock-free ring buffer."""
+
+    seq: int
+    timestamp_ns: int
+    kind: str
+    stream_idx: int
+    primary_id: int
+    secondary_id: int
+    detail: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "timestamp_ns": self.timestamp_ns,
+            "event": self.kind,
+            "stream_idx": self.stream_idx,
+            **self.detail,
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), separators=(",", ":"))
+
+
+@dataclass(frozen=True)
+class TelemetryCounters:
+    """Prometheus-compatible snapshot of Rust atomic telemetry counters."""
+
+    interventions_total: int
+    dead_ends_total: int
+    entropy_trips_total: int
+    choreo_unlocks_total: int
+    dropped_events_total: int
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+    def to_prometheus_text(self) -> str:
+        """Render counters in standard Prometheus text exposition format."""
+        lines = [
+            "# HELP bytelatch_interventions_total Total top-1 greedy tokens blocked by ByteLatch.",
+            "# TYPE bytelatch_interventions_total counter",
+            f"bytelatch_interventions_total {self.interventions_total}",
+            "# HELP bytelatch_dead_ends_total Total dead-end fallback activations.",
+            "# TYPE bytelatch_dead_ends_total counter",
+            f"bytelatch_dead_ends_total {self.dead_ends_total}",
+            "# HELP bytelatch_entropy_trips_total Total rolling Shannon entropy circuit-breaker trips.",
+            "# TYPE bytelatch_entropy_trips_total counter",
+            f"bytelatch_entropy_trips_total {self.entropy_trips_total}",
+            "# HELP bytelatch_choreo_unlocks_total Total require_prior latch unlocks.",
+            "# TYPE bytelatch_choreo_unlocks_total counter",
+            f"bytelatch_choreo_unlocks_total {self.choreo_unlocks_total}",
+            "# HELP bytelatch_dropped_events_total Telemetry ring buffer overflow drops.",
+            "# TYPE bytelatch_dropped_events_total counter",
+            f"bytelatch_dropped_events_total {self.dropped_events_total}",
+        ]
+        return "\n".join(lines) + "\n"
+
+
+def _decode_event(raw: LgTelemetryEvent, rule_ids: tuple[str, ...]) -> TelemetryEvent:
+    kind_code = int(raw.kind)
+    kind = _KIND_NAMES.get(kind_code, f"unknown_{kind_code}")
+    p_id = int(raw.primary_id)
+    s_id = int(raw.secondary_id)
+    detail: dict[str, Any] = {}
+    if kind == "top1_blocked":
+        detail = {"blocked_token_id": p_id, "dfa_state": s_id}
+    elif kind == "dead_end":
+        detail = {"eos_token_id": p_id, "dfa_state": s_id}
+    elif kind == "entropy_trip":
+        detail = {"eos_token_id": p_id, "rolling_entropy_nats": round(s_id / 1000.0, 4)}
+    elif kind in ("choreo_unlock", "choreo_lock"):
+        rid = rule_ids[p_id] if 0 <= p_id < len(rule_ids) else f"rule_{p_id}"
+        detail = {
+            "rule_id": rid,
+            "rule_idx": p_id,
+            "source": _UNLOCK_SOURCES.get(s_id, "unknown"),
+        }
+    return TelemetryEvent(
+        seq=int(raw.seq),
+        timestamp_ns=int(raw.timestamp_ns),
+        kind=kind,
+        stream_idx=int(raw.stream_idx),
+        primary_id=p_id,
+        secondary_id=s_id,
+        detail=detail,
+    )
+
+
+def _counters_from_raw(raw: LgTelemetryCounters) -> TelemetryCounters:
+    return TelemetryCounters(
+        interventions_total=int(raw.interventions_total),
+        dead_ends_total=int(raw.dead_ends_total),
+        entropy_trips_total=int(raw.entropy_trips_total),
+        choreo_unlocks_total=int(raw.choreo_unlocks_total),
+        dropped_events_total=int(raw.dropped_events_total),
+    )
+
+
+class TelemetryExporter:
+    """Background drainer forwarding Rust ring-buffer events to `logging`, file, and OTel API."""
+
+    def __init__(
+        self,
+        guard: RustGuard,
+        *,
+        interval_ms: int = 50,
+        log_level: int = logging.INFO,
+        logger_name: str = "bytelatch",
+        file_path: str | os.PathLike[str] | None = None,
+        otel_enabled: bool = True,
+        on_event: Callable[[TelemetryEvent], None] | None = None,
+        start_thread: bool = True,
+    ) -> None:
+        self._guard = guard
+        self._interval_s = max(0.005, float(interval_ms) / 1000.0)
+        self._log_level = int(log_level)
+        self._logger = logging.getLogger(logger_name)
+        self._file_path = Path(file_path) if file_path is not None else None
+        self._file_lock = threading.Lock()
+        self._on_event = on_event
+
+        # Optional OpenTelemetry API instrumentation (no-op if host didn't install opentelemetry-api)
+        self._otel_tracer: Any = None
+        self._otel_counters: dict[str, Any] = {}
+        if otel_enabled:
+            try:
+                from opentelemetry import metrics as otel_metrics  # type: ignore[import-not-found]
+                from opentelemetry import trace as otel_trace  # type: ignore[import-not-found]
+
+                self._otel_tracer = otel_trace.get_tracer("bytelatch")
+                meter = otel_metrics.get_meter("bytelatch")
+                self._otel_counters = {
+                    "top1_blocked": meter.create_counter("bytelatch.interventions"),
+                    "dead_end": meter.create_counter("bytelatch.dead_ends"),
+                    "entropy_trip": meter.create_counter("bytelatch.entropy_trips"),
+                    "choreo_unlock": meter.create_counter("bytelatch.choreo_unlocks"),
+                }
+            except ImportError:
+                pass
+
+        self._guard.set_telemetry_enabled(True)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        if start_thread:
+            self._thread = threading.Thread(
+                target=self._loop, name="bytelatch-telemetry", daemon=True
+            )
+            self._thread.start()
+
+    def counters(self) -> TelemetryCounters:
+        return _counters_from_raw(self._guard.telemetry_counters())
+
+    def drain_once(self, max_events: int = 256) -> list[TelemetryEvent]:
+        """Drain pending events from Rust and emit to logger, optional file, and OTel API."""
+        raw_list = self._guard.drain_telemetry(max_events=max_events)
+        if not raw_list:
+            return []
+
+        events = [_decode_event(r, self._guard.choreo_rule_ids) for r in raw_list]
+        for ev in events:
+            self._emit(ev)
+        return events
+
+    def flush(self) -> list[TelemetryEvent]:
+        """Synchronously drain all currently queued events."""
+        drained: list[TelemetryEvent] = []
+        while True:
+            batch = self.drain_once(max_events=256)
+            if not batch:
+                break
+            drained.extend(batch)
+        return drained
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        self.flush()
+        self._guard.set_telemetry_enabled(False)
+
+    def _emit(self, ev: TelemetryEvent) -> None:
+        payload = ev.to_dict()
+        # 1. Standard Python logging (propagates to agent logs / CloudWatch Logs by default)
+        self._logger.log(
+            self._log_level,
+            ev.to_json(),
+            extra={"bytelatch_event": payload},
+        )
+
+        # 2. Optional separate local JSONL audit log file
+        if self._file_path is not None:
+            with self._file_lock:
+                self._file_path.parent.mkdir(parents=True, exist_ok=True)
+                with self._file_path.open("a", encoding="utf-8") as fh:
+                    fh.write(ev.to_json() + "\n")
+
+        # 3. Standard OpenTelemetry API (spans + counters) when installed by host app
+        if self._otel_tracer is not None:
+            attrs = {f"bytelatch.{k}": v for k, v in payload.items()}
+            with self._otel_tracer.start_as_current_span(
+                f"bytelatch.{ev.kind}", attributes=attrs
+            ):
+                pass
+            ctr = self._otel_counters.get(ev.kind)
+            if ctr is not None:
+                ctr.add(1, attributes={"bytelatch.event": ev.kind})
+
+        if self._on_event is not None:
+            self._on_event(ev)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self._interval_s):
+            self.drain_once()

@@ -1,0 +1,218 @@
+"""Thin import-light vLLM Model Runner V2 LogitsProcessor adapter.
+
+Compiles `guard.yml` + tokenizer vocabulary in Rust (`bytelatch_core`) and
+executes zero-host-sync Triton kernels on GPU VRAM.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import weakref
+from functools import lru_cache
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+try:
+    from vllm.v1.worker.gpu.sample.logits_processor import (
+        LogitsContext,
+        LogitsProcessor,
+        LogitsProcRequestState,
+    )
+except ImportError as exc:  # pragma: no cover
+    raise ImportError(
+        "ByteLatch requires a vLLM build supporting the Model Runner V2 "
+        "custom logits processor interface ('vllm.v1.worker.gpu.sample.logits_processor')."
+    ) from exc
+
+from bytelatch.errors import PolicyError
+
+if TYPE_CHECKING:
+    import numpy as np
+    import torch
+    from vllm.config import VllmConfig
+    from vllm.sampling_params import SamplingParams
+
+    from bytelatch._rust import DeviceGuard
+
+logger = logging.getLogger(__name__)
+
+_ATTACHED_IDS: set[int] = set()
+_ATTACHED_FINALIZERS: list[weakref.finalize] = []
+
+
+def _mark_attached(req_states: Any) -> bool:
+    anchor = getattr(req_states, "all_token_ids", req_states)
+    key = id(anchor)
+    if key in _ATTACHED_IDS:
+        return False
+    _ATTACHED_IDS.add(key)
+    try:
+        _ATTACHED_FINALIZERS.append(weakref.finalize(anchor, _ATTACHED_IDS.discard, key))
+    except TypeError:
+        pass
+    return True
+
+
+@lru_cache(maxsize=1)
+def _frontend_policy_opt_out(policy_path: str) -> tuple[bool, bool]:
+    if not policy_path.strip():
+        return (False, True)
+    p = Path(policy_path)
+    if not p.is_file():
+        return (False, True)
+    try:
+        from bytelatch._rust import check_policy_yaml
+
+        _, allow_opt = check_policy_yaml(p.read_text(encoding="utf-8-sig"))
+        return (True, allow_opt)
+    except Exception:
+        return (False, True)
+
+
+class ByteLatchProcessor(LogitsProcessor):
+    """Deterministic byte-level phrase circuit breaker for vLLM Model Runner V2."""
+
+    def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState) -> None:
+        self._active: bool = False
+        self._allow_opt_out: bool = False
+        self._opt_out_warned: bool = False
+        self.req_states = req_states
+        self.guard: DeviceGuard | None = None
+        self._row_states_buf: torch.Tensor | None = None
+
+        if not _mark_attached(req_states):
+            logger.warning("ByteLatchProcessor already attached via entry point; skipping duplicate.")
+            return
+
+        policy_env = os.environ.get("BYTELATCH_POLICY", "").strip()
+        required = os.environ.get("BYTELATCH_REQUIRED", "").strip().lower() in ("1", "true", "yes")
+        if not policy_env:
+            if required:
+                raise PolicyError("BYTELATCH_REQUIRED=1 but BYTELATCH_POLICY is not set")
+            logger.info("ByteLatch installed; BYTELATCH_POLICY not set — running in no-op mode.")
+            return
+
+        import numpy as np
+        import torch
+
+        from bytelatch._rust import RustGuard
+        from bytelatch.vocab import extract_tokenizer_csr, resolve_vllm_tokenizer
+
+        tok, eos_id = resolve_vllm_tokenizer(vllm_config)
+        tok_offsets, tok_bytes, v_sz, primary_eos = extract_tokenizer_csr(
+            tok, vocab_size=int(req_states.vocab_size), eos_token_id=eos_id
+        )
+        rust_guard = RustGuard.from_yaml_and_vocab(
+            Path(policy_env), tok_offsets, tok_bytes, vocab_size=v_sz, eos_token_id=primary_eos
+        )
+        self._allow_opt_out = rust_guard.allow_opt_out
+
+        device = req_states.device
+        self.guard = rust_guard.to_device(device)
+
+        m = int(req_states.max_num_reqs)
+        pin = device.type == "cuda"
+        self.enabled_np: np.ndarray = np.zeros(m, dtype=np.bool_)
+        self.dirty_np: np.ndarray = np.zeros(m, dtype=np.bool_)
+        self.enabled_cpu: torch.Tensor = torch.zeros(m, dtype=torch.bool, pin_memory=pin)
+        self.enabled_gpu: torch.Tensor = torch.zeros(m, dtype=torch.bool, device=device)
+        self.staged_slots_cpu: torch.Tensor = torch.empty(m, dtype=torch.int64, pin_memory=pin)
+        self.staged_slots_gpu: torch.Tensor = torch.empty(m, dtype=torch.int64, device=device)
+        self.slot_state: torch.Tensor = torch.full((m,), self.guard.start_text, dtype=torch.int32, device=device)
+        self.slot_cursor: torch.Tensor = torch.zeros(m, dtype=torch.int32, device=device)
+        self._active = True
+
+        logger.info(
+            "ByteLatch active (Rust core): policy=%s dfa_states=%d vocab=%d",
+            policy_env,
+            self.guard.num_states,
+            self.guard.vocab_size,
+        )
+
+    @classmethod
+    def validate_params(cls, sampling_params: SamplingParams) -> None:
+        extra = getattr(sampling_params, "extra_args", None)
+        if not extra:
+            return
+        for key in extra:
+            if key.startswith("bytelatch_") and key != "bytelatch_enabled":
+                raise ValueError(f"Unknown ByteLatch extra_args key: {key!r}")
+        if "bytelatch_enabled" in extra:
+            val = extra["bytelatch_enabled"]
+            if type(val) is not bool:
+                raise ValueError(
+                    f"extra_args['bytelatch_enabled'] must be a bool, got {type(val).__name__}"
+                )
+            if val is False:
+                has_pol, allow_opt = _frontend_policy_opt_out(os.environ.get("BYTELATCH_POLICY", ""))
+                if has_pol and not allow_opt:
+                    raise ValueError(
+                        "ByteLatch opt-out (bytelatch_enabled=false) is disabled by server policy"
+                    )
+
+    def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
+        if not self._active:
+            return False
+        extra = getattr(sampling_params, "extra_args", None) or {}
+        enabled = True
+        if extra.get("bytelatch_enabled", True) is False:
+            if self._allow_opt_out:
+                enabled = False
+            elif not self._opt_out_warned:
+                logger.warning("Request attempted opt-out while allow_opt_out=false; enforcing guard.")
+                self._opt_out_warned = True
+        self.enabled_np[req_idx] = enabled
+        self.enabled_cpu[req_idx] = enabled
+        self.dirty_np[req_idx] = True
+        return enabled
+
+    def apply_staged_writes(self) -> None:
+        if not self._active or self.guard is None or not bool(self.dirty_np.any()):
+            return
+        import numpy as np
+        import torch
+
+        self.enabled_gpu.copy_(self.enabled_cpu, non_blocking=True)
+        slots = np.flatnonzero(self.dirty_np)
+        k = int(slots.size)
+        if k > 0:
+            self.staged_slots_cpu[:k].copy_(torch.from_numpy(slots))
+            idx_gpu = self.staged_slots_gpu[:k]
+            idx_gpu.copy_(self.staged_slots_cpu[:k], non_blocking=True)
+            self.slot_state.index_fill_(0, idx_gpu, self.guard.start_text)
+            self.slot_cursor.index_fill_(0, idx_gpu, 0)
+        self.dirty_np.fill(False)
+
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        if not self._active or self.guard is None or int(logits.shape[0]) == 0:
+            return logits
+        if not bool(self.enabled_np[ctx.idx_mapping_np].any()):
+            return logits
+        if bool(self.dirty_np.any()):
+            self.apply_staged_writes()
+
+        from bytelatch.runtime import triton_kernels
+
+        triton_kernels.advance_committed(
+            self.guard,
+            self.slot_state,
+            self.slot_cursor,
+            self.enabled_gpu,
+            ctx.idx_mapping,
+            self.req_states.all_token_ids.gpu,
+            self.req_states.prompt_len.gpu,
+            self.req_states.total_len.gpu,
+        )
+        row_states = triton_kernels.compute_row_states(
+            self.guard,
+            self.slot_state,
+            self.enabled_gpu,
+            ctx.expanded_idx_mapping,
+            ctx.expanded_local_pos,
+            ctx.input_ids,
+            out=self._row_states_buf,
+        )
+        if self._row_states_buf is None or self._row_states_buf.shape[0] < row_states.shape[0]:
+            self._row_states_buf = row_states
+        return triton_kernels.apply_ban_mask(logits, row_states, self.guard)
