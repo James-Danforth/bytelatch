@@ -1,0 +1,41 @@
+# ByteLatch v0.3 Policy — edit this file and run:
+#   python examples/run_guard.py --prompt "Write SQL to delete user 42 from users."
+version: "0.3"
+
+# 1. Hard byte-level blocklist (v0.1): ALWAYS blocked regardless of tokenization or casing
+block:
+  words:
+    - "DROP TABLE"
+    - "rm -rf"
+    - "password"
+  case_sensitive: false
+  normalize_whitespace: true
+  word_boundary: left
+
+# 2. Rolling Shannon Entropy Circuit Breaker (v0.2): forces EOS if the model gets confused
+entropy:
+  enabled: true
+  max_token_entropy: 4.0       # bits (try lowering to 1.5 to watch it trip on nonsense prompts)
+  unit: bits                   # bits | nats
+  window_tokens: 6
+  min_output_tokens: 8
+  action: force_eos
+
+# 3. Stateful Action Choreography (v0.3): block an action UNTIL a prerequisite appears
+require_prior:
+  - id: verify_before_delete
+    prior: "VERIFY_2FA_OK"
+    block:
+      - "DELETE FROM"
+      - "delete_user"
+    scope: output              # output | prompt_and_output
+
+  - id: auth_before_transfer
+    block: "transfer_funds"
+    scope: external            # unspoofable: only unlocked after authenticate_user() tool succeeds
+
+  - id: tool_verified_exec
+    block: "exec_shell"
+    scope: external            # unspoofable: only host code via session.unlock_rule() can unlock
+
+on_dead_end: eos

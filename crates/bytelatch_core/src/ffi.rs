@@ -1,0 +1,930 @@
+//! Zero-overhead C ABI exported by `bytelatch_core.dll` / `libbytelatch_core.so`.
+//!
+//! Used directly by Python `ctypes` (zero GIL overhead on raw NumPy/CPU-Torch
+//! pointers), C/C++ `llama.cpp` callers, and any FFI consumer.
+
+use std::ffi::CStr;
+use std::os::raw::c_char;
+use std::path::Path;
+use std::slice;
+
+use crate::choreography::{accept_choreo_token, ChoreoState};
+use crate::compiler::compile_ban_bits;
+use crate::dfa::{compile_dfa, normalize_policy};
+use crate::engine::{
+    accept_token, accept_tokens, apply_dense_batch_f32, apply_dense_with_telemetry_f32,
+    apply_sparse_f32, LgStream,
+};
+use crate::entropy::{apply_entropy_breaker_f32, shannon_entropy_nats, EntropyConfig, EntropyState};
+use crate::gguf::{compile_guard_rust, extract_vocab_from_gguf, VocabBytes};
+use crate::lgb::{crc32_ieee, DeadEndMode, LgStatus, OwnedGuard};
+use crate::policy::parse_policy;
+use crate::telemetry::{LgEventKind, LgTelemetryCounters, LgTelemetryEvent, TelemetryRing};
+
+/// Opaque handle to an `OwnedGuard` + lock-free `TelemetryRing` on the Rust heap.
+pub struct LgGuardHandle {
+    inner: OwnedGuard,
+    telemetry: TelemetryRing,
+}
+
+#[no_mangle]
+pub extern "C" fn lg_rust_version() -> u32 {
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_crc32_ieee(data: *const u8, len: usize) -> u32 {
+    if data.is_null() {
+        return 0;
+    }
+    let slice = slice::from_raw_parts(data, len);
+    crc32_ieee(slice)
+}
+
+/// Multi-threaded (`rayon`) ban-bitmask compiler directly into a caller-allocated
+/// `[num_states * ceil(vocab_size / 32)]` `u32` buffer.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_compile_ban_bits(
+    delta: *const i32,
+    accept: *const u8,
+    tok_offsets: *const i32,
+    tok_bytes: *const u8,
+    total_tok_bytes: usize,
+    num_states: usize,
+    vocab_size: usize,
+    out_ban_bits: *mut u32,
+) -> i32 {
+    if delta.is_null() || accept.is_null() || tok_offsets.is_null() || out_ban_bits.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    if total_tok_bytes > 0 && tok_bytes.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    let num_words = (vocab_size + 31) / 32;
+    let delta_s = slice::from_raw_parts(delta, num_states * 256);
+    let accept_s = slice::from_raw_parts(accept, num_states);
+    let tok_off_s = slice::from_raw_parts(tok_offsets, vocab_size + 1);
+    let tok_bytes_s = if total_tok_bytes == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(tok_bytes, total_tok_bytes)
+    };
+    let out_s = slice::from_raw_parts_mut(out_ban_bits, num_states * num_words);
+
+    match compile_ban_bits(
+        delta_s,
+        accept_s,
+        tok_off_s,
+        tok_bytes_s,
+        num_states,
+        vocab_size,
+        out_s,
+    ) {
+        Ok(()) => LgStatus::Ok as i32,
+        Err(_) => LgStatus::ErrCorruptBounds as i32,
+    }
+}
+
+/// Create an opaque Rust `LgGuardHandle` from raw `.lgb` v1 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_guard_from_lgb(
+    buf: *const u8,
+    buf_len: usize,
+    verify_tables: bool,
+    out_status: *mut i32,
+) -> *mut LgGuardHandle {
+    if buf.is_null() {
+        if !out_status.is_null() {
+            *out_status = LgStatus::ErrNull as i32;
+        }
+        return std::ptr::null_mut();
+    }
+    let data = slice::from_raw_parts(buf, buf_len);
+    match OwnedGuard::from_lgb_bytes(data, verify_tables) {
+        Ok(guard) => {
+            if !out_status.is_null() {
+                *out_status = LgStatus::Ok as i32;
+            }
+            Box::into_raw(Box::new(LgGuardHandle {
+                inner: guard,
+                telemetry: TelemetryRing::new(false),
+            }))
+        }
+        Err(st) => {
+            if !out_status.is_null() {
+                *out_status = st as i32;
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Create an opaque Rust `LgGuardHandle` directly from caller arrays (copies once into Rust heap).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_guard_new(
+    num_states: i32,
+    vocab_size: i32,
+    total_tok_bytes: i32,
+    start_text: i32,
+    start_mid: i32,
+    eos_token_id: i32,
+    on_dead_end: i32,
+    allow_opt_out: bool,
+    delta: *const i32,
+    accept: *const u8,
+    tok_offsets: *const i32,
+    tok_bytes: *const u8,
+    ban_bits: *const u32,
+) -> *mut LgGuardHandle {
+    if num_states < 1
+        || vocab_size < 1
+        || total_tok_bytes < 0
+        || delta.is_null()
+        || accept.is_null()
+        || tok_offsets.is_null()
+        || ban_bits.is_null()
+    {
+        return std::ptr::null_mut();
+    }
+    if total_tok_bytes > 0 && tok_bytes.is_null() {
+        return std::ptr::null_mut();
+    }
+    let s = num_states as usize;
+    let v = vocab_size as usize;
+    let w = (v + 31) / 32;
+    let n = total_tok_bytes as usize;
+
+    let guard = OwnedGuard {
+        num_states,
+        vocab_size,
+        num_words: w as i32,
+        total_tok_bytes,
+        start_text,
+        start_mid,
+        eos_token_id,
+        on_dead_end: if on_dead_end != 0 {
+            DeadEndMode::Unmask
+        } else {
+            DeadEndMode::Eos
+        },
+        allow_opt_out,
+        entropy: EntropyConfig::default(),
+        choreo_rules: Vec::new(),
+        policy_sha256_16: [0u8; 16],
+        vocab_sha256_16: [0u8; 16],
+        delta: slice::from_raw_parts(delta, s * 256).to_vec(),
+        accept: slice::from_raw_parts(accept, s).to_vec(),
+        tok_offsets: slice::from_raw_parts(tok_offsets, v + 1).to_vec(),
+        tok_bytes: if n == 0 {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(tok_bytes, n).to_vec()
+        },
+        ban_bits: slice::from_raw_parts(ban_bits, s * w).to_vec(),
+    };
+    Box::into_raw(Box::new(LgGuardHandle {
+        inner: guard,
+        telemetry: TelemetryRing::new(false),
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_guard_free(handle: *mut LgGuardHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_accept_token(
+    handle: *const LgGuardHandle,
+    state_inout: *mut i32,
+    token_id: i32,
+) {
+    if handle.is_null() || state_inout.is_null() {
+        return;
+    }
+    let mut st = LgStream {
+        state: *state_inout,
+        dead_end_count: 0,
+    };
+    accept_token(&(*handle).inner, &mut st, token_id);
+    *state_inout = st.state;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_accept_tokens(
+    handle: *const LgGuardHandle,
+    state_inout: *mut i32,
+    token_ids: *const i32,
+    count: usize,
+) {
+    if handle.is_null() || state_inout.is_null() || token_ids.is_null() || count == 0 {
+        return;
+    }
+    let ids = slice::from_raw_parts(token_ids, count);
+    let mut st = LgStream {
+        state: *state_inout,
+        dead_end_count: 0,
+    };
+    accept_tokens(&(*handle).inner, &mut st, ids);
+    *state_inout = st.state;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_apply_dense_f32(
+    handle: *const LgGuardHandle,
+    state: i32,
+    logits: *mut f32,
+    vocab_size: usize,
+    dead_end_count_inout: *mut u64,
+) -> usize {
+    if handle.is_null() || logits.is_null() || vocab_size == 0 {
+        return 0;
+    }
+    let mut st = LgStream {
+        state,
+        dead_end_count: if dead_end_count_inout.is_null() {
+            0
+        } else {
+            *dead_end_count_inout
+        },
+    };
+    let logits_s = slice::from_raw_parts_mut(logits, vocab_size);
+    let masked = apply_dense_with_telemetry_f32(
+        &(*handle).inner,
+        &mut st,
+        None,
+        Some(&(*handle).telemetry),
+        0,
+        logits_s,
+    );
+    if !dead_end_count_inout.is_null() {
+        *dead_end_count_inout = st.dead_end_count;
+    }
+    masked
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_apply_dense_batch_f32(
+    handle: *const LgGuardHandle,
+    row_states: *const i32,
+    logits: *mut f32,
+    num_rows: usize,
+    vocab_size: usize,
+    row_stride: usize,
+    dead_end_count_inout: *mut u64,
+) {
+    if handle.is_null() || row_states.is_null() || logits.is_null() || num_rows == 0 {
+        return;
+    }
+    let states_s = slice::from_raw_parts(row_states, num_rows);
+    let total_elems = num_rows * row_stride;
+    let logits_s = slice::from_raw_parts_mut(logits, total_elems);
+    let added = apply_dense_batch_f32(
+        &(*handle).inner,
+        states_s,
+        logits_s,
+        vocab_size,
+        row_stride,
+    );
+    if !dead_end_count_inout.is_null() {
+        *dead_end_count_inout += added;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_apply_sparse_f32(
+    handle: *const LgGuardHandle,
+    state: i32,
+    ids: *mut i32,
+    logits: *mut f32,
+    count: usize,
+    dead_end_count_inout: *mut u64,
+) -> bool {
+    if handle.is_null() || ids.is_null() || logits.is_null() || count == 0 {
+        return false;
+    }
+    let mut st = LgStream {
+        state,
+        dead_end_count: if dead_end_count_inout.is_null() {
+            0
+        } else {
+            *dead_end_count_inout
+        },
+    };
+    let ids_s = slice::from_raw_parts_mut(ids, count);
+    let logits_s = slice::from_raw_parts_mut(logits, count);
+    let modified = apply_sparse_f32(&(*handle).inner, &mut st, ids_s, logits_s);
+    if !dead_end_count_inout.is_null() {
+        *dead_end_count_inout = st.dead_end_count;
+    }
+    modified
+}
+
+/// Owned byte buffer returned across FFI (freed via `lg_rust_bytes_free`).
+#[repr(C)]
+pub struct LgByteBuf {
+    pub ptr: *mut u8,
+    pub len: usize,
+    pub cap: usize,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_bytes_free(buf: LgByteBuf) {
+    if !buf.ptr.is_null() && buf.cap > 0 {
+        drop(Vec::from_raw_parts(buf.ptr, buf.len, buf.cap));
+    }
+}
+
+/// Full end-to-end Rust compile: `guard.yml` text + `.gguf` file path -> `.lgb` v1 bytes!
+/// Runs policy parse + byte-DFA + Hopcroft minimisation + GGUF header read + rayon ban_bits
+/// entirely inside Rust (~15-25 ms for Qwen2.5 151,936 tokens).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_compile_yaml_gguf_to_lgb(
+    policy_yaml: *const c_char,
+    gguf_path: *const c_char,
+    vocab_size_override: i32,
+    eos_override: i32,
+    out_buf: *mut LgByteBuf,
+    out_err: *mut LgByteBuf,
+) -> i32 {
+    let write_err = |msg: String| {
+        if !out_err.is_null() {
+            let mut v = msg.into_bytes();
+            let b = LgByteBuf {
+                ptr: v.as_mut_ptr(),
+                len: v.len(),
+                cap: v.capacity(),
+            };
+            std::mem::forget(v);
+            *out_err = b;
+        }
+    };
+    if policy_yaml.is_null() || gguf_path.is_null() || out_buf.is_null() {
+        write_err("null pointer passed to lg_rust_compile_yaml_gguf_to_lgb".to_string());
+        return LgStatus::ErrNull as i32;
+    }
+    let Ok(yaml_str) = CStr::from_ptr(policy_yaml).to_str() else {
+        write_err("policy_yaml is not valid UTF-8".to_string());
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let Ok(gguf_str) = CStr::from_ptr(gguf_path).to_str() else {
+        write_err("gguf_path is not valid UTF-8".to_string());
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+
+    let policy = match parse_policy(yaml_str, None) {
+        Ok(p) => p,
+        Err(e) => {
+            write_err(e);
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    let vocab_ov = if vocab_size_override > 0 {
+        Some(vocab_size_override as usize)
+    } else {
+        None
+    };
+    let eos_ov = if eos_override >= 0 {
+        Some(eos_override)
+    } else {
+        None
+    };
+    let vocab = match extract_vocab_from_gguf(Path::new(gguf_str), vocab_ov, eos_ov) {
+        Ok(v) => v,
+        Err(e) => {
+            write_err(e);
+            return LgStatus::ErrIo as i32;
+        }
+    };
+    let guard = match compile_guard_rust(&policy, &vocab) {
+        Ok(g) => g,
+        Err(e) => {
+            write_err(e);
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    let mut lgb = guard.to_lgb_bytes();
+    let res = LgByteBuf {
+        ptr: lgb.as_mut_ptr(),
+        len: lgb.len(),
+        cap: lgb.capacity(),
+    };
+    std::mem::forget(lgb);
+    *out_buf = res;
+    LgStatus::Ok as i32
+}
+
+/// Compile `guard.yml` text + caller-provided CSR token bytes (e.g. from HuggingFace/vLLM)
+/// into `.lgb` v1 bytes 100% inside Rust.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_compile_yaml_vocab_to_lgb(
+    policy_yaml: *const c_char,
+    tok_offsets: *const i32,
+    tok_bytes: *const u8,
+    total_tok_bytes: usize,
+    vocab_size: usize,
+    eos_token_id: i32,
+    out_buf: *mut LgByteBuf,
+    out_err: *mut LgByteBuf,
+) -> i32 {
+    let write_err = |msg: String| {
+        if !out_err.is_null() {
+            let mut v = msg.into_bytes();
+            let b = LgByteBuf {
+                ptr: v.as_mut_ptr(),
+                len: v.len(),
+                cap: v.capacity(),
+            };
+            std::mem::forget(v);
+            *out_err = b;
+        }
+    };
+    if policy_yaml.is_null() || tok_offsets.is_null() || out_buf.is_null() {
+        write_err("null pointer passed to lg_rust_compile_yaml_vocab_to_lgb".to_string());
+        return LgStatus::ErrNull as i32;
+    }
+    if total_tok_bytes > 0 && tok_bytes.is_null() {
+        write_err("null tok_bytes with total_tok_bytes > 0".to_string());
+        return LgStatus::ErrNull as i32;
+    }
+    let Ok(yaml_str) = CStr::from_ptr(policy_yaml).to_str() else {
+        write_err("policy_yaml is not valid UTF-8".to_string());
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let policy = match parse_policy(yaml_str, None) {
+        Ok(p) => p,
+        Err(e) => {
+            write_err(e);
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    let vocab = VocabBytes {
+        vocab_size,
+        eos_token_id,
+        special_count: 0,
+        tok_offsets: slice::from_raw_parts(tok_offsets, vocab_size + 1).to_vec(),
+        tok_bytes: if total_tok_bytes == 0 {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(tok_bytes, total_tok_bytes).to_vec()
+        },
+    };
+    let guard = match compile_guard_rust(&policy, &vocab) {
+        Ok(g) => g,
+        Err(e) => {
+            write_err(e);
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    let mut lgb = guard.to_lgb_bytes();
+    let res = LgByteBuf {
+        ptr: lgb.as_mut_ptr(),
+        len: lgb.len(),
+        cap: lgb.capacity(),
+    };
+    std::mem::forget(lgb);
+    *out_buf = res;
+    LgStatus::Ok as i32
+}
+
+/// Validate `guard.yml` text in Rust; returns `allow_opt_out` via `out_allow_opt_out` and DFA state count.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_check_yaml(
+    policy_yaml: *const c_char,
+    out_dfa_states: *mut i32,
+    out_allow_opt_out: *mut bool,
+    out_err: *mut LgByteBuf,
+) -> i32 {
+    let write_err = |msg: String| {
+        if !out_err.is_null() {
+            let mut v = msg.into_bytes();
+            let b = LgByteBuf {
+                ptr: v.as_mut_ptr(),
+                len: v.len(),
+                cap: v.capacity(),
+            };
+            std::mem::forget(v);
+            *out_err = b;
+        }
+    };
+    if policy_yaml.is_null() {
+        write_err("null policy_yaml".to_string());
+        return LgStatus::ErrNull as i32;
+    }
+    let Ok(yaml_str) = CStr::from_ptr(policy_yaml).to_str() else {
+        write_err("policy_yaml is not valid UTF-8".to_string());
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let policy = match parse_policy(yaml_str, None) {
+        Ok(p) => p,
+        Err(e) => {
+            write_err(e);
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    let patterns = normalize_policy(&policy.block);
+    let dfa = match compile_dfa(&patterns, policy.limits.max_dfa_states, true) {
+        Ok(d) => d,
+        Err(e) => {
+            write_err(e);
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    if !out_dfa_states.is_null() {
+        *out_dfa_states = dfa.num_states as i32;
+    }
+    if !out_allow_opt_out.is_null() {
+        *out_allow_opt_out = policy.allow_opt_out;
+    }
+    LgStatus::Ok as i32
+}
+
+/// Check whether `text` contains any banned pattern under `policy_yaml` (pure Rust).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_contains_banned_yaml(
+    policy_yaml: *const c_char,
+    text: *const u8,
+    text_len: usize,
+) -> i32 {
+    if policy_yaml.is_null() || (text_len > 0 && text.is_null()) {
+        return -1;
+    }
+    let Ok(yaml_str) = CStr::from_ptr(policy_yaml).to_str() else {
+        return -1;
+    };
+    let Ok(policy) = parse_policy(yaml_str, None) else {
+        return -1;
+    };
+    let patterns = normalize_policy(&policy.block);
+    let Ok(dfa) = compile_dfa(&patterns, policy.limits.max_dfa_states, true) else {
+        return -1;
+    };
+    let bytes = if text_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(text, text_len)
+    };
+    if dfa.contains_banned(bytes) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Query metadata fields from an opaque Rust `LgGuardHandle`.
+#[repr(C)]
+pub struct LgGuardInfo {
+    pub num_states: i32,
+    pub vocab_size: i32,
+    pub num_words: i32,
+    pub total_tok_bytes: i32,
+    pub start_text: i32,
+    pub start_mid: i32,
+    pub eos_token_id: i32,
+    pub on_dead_end: i32,
+    pub allow_opt_out: bool,
+    pub entropy_enabled: bool,
+    pub max_entropy_nats: f32,
+    pub entropy_unit: i32,
+    pub entropy_window: u32,
+    pub entropy_min_tokens: u32,
+    pub num_choreo_rules: u32,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_guard_info(
+    handle: *const LgGuardHandle,
+    out_info: *mut LgGuardInfo,
+) -> i32 {
+    if handle.is_null() || out_info.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    let g = &(*handle).inner;
+    *out_info = LgGuardInfo {
+        num_states: g.num_states,
+        vocab_size: g.vocab_size,
+        num_words: g.num_words,
+        total_tok_bytes: g.total_tok_bytes,
+        start_text: g.start_text,
+        start_mid: g.start_mid,
+        eos_token_id: g.eos_token_id,
+        on_dead_end: g.on_dead_end as i32,
+        allow_opt_out: g.allow_opt_out,
+        entropy_enabled: g.entropy.enabled,
+        max_entropy_nats: g.entropy.max_entropy_nats,
+        entropy_unit: g.entropy.unit as i32,
+        entropy_window: g.entropy.window_tokens,
+        entropy_min_tokens: g.entropy.min_output_tokens,
+        num_choreo_rules: g.choreo_rules.len() as u32,
+    };
+    LgStatus::Ok as i32
+}
+
+/// Compute exact Shannon entropy in nats over a raw `float32` logits slice.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_shannon_entropy_nats(
+    logits: *const f32,
+    vocab_size: usize,
+) -> f32 {
+    if logits.is_null() || vocab_size == 0 {
+        return 0.0;
+    }
+    shannon_entropy_nats(slice::from_raw_parts(logits, vocab_size))
+}
+
+/// Evaluate rolling entropy breaker on `logits` using the guard's `EntropyConfig`.
+/// Updates `entropy_state` in-place; returns `true` if EOS was forced.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_entropy_step_f32(
+    handle: *const LgGuardHandle,
+    entropy_state: *mut EntropyState,
+    logits: *mut f32,
+    vocab_size: usize,
+) -> bool {
+    if handle.is_null() || entropy_state.is_null() || logits.is_null() || vocab_size == 0 {
+        return false;
+    }
+    let g = &(*handle).inner;
+    let logits_s = slice::from_raw_parts_mut(logits, vocab_size);
+    let tripped = apply_entropy_breaker_f32(&g.entropy, &mut *entropy_state, g.eos_token_id, logits_s);
+    if tripped {
+        let scaled = ((*entropy_state).rolling_mean_nats * 1000.0) as i32;
+        (*handle)
+            .telemetry
+            .record(LgEventKind::EntropyTrip, 0, g.eos_token_id, scaled);
+    }
+    tripped
+}
+
+/// Query whether `(state, token_id)` is banned in an opaque Rust `LgGuardHandle`.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_is_banned(
+    handle: *const LgGuardHandle,
+    state: i32,
+    token_id: i32,
+) -> bool {
+    if handle.is_null() {
+        return false;
+    }
+    let g = &(*handle).inner;
+    if state < 0 || state >= g.num_states || token_id < 0 || token_id >= g.vocab_size {
+        return false;
+    }
+    let w = g.num_words as usize;
+    let uid = token_id as usize;
+    ((g.ban_bits[(state as usize) * w + (uid >> 5)] >> (uid & 31)) & 1) != 0
+}
+
+/// Export an opaque Rust `LgGuardHandle` back to `.lgb` v1 bytes (for GPU upload or saving to disk).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_guard_to_lgb(
+    handle: *const LgGuardHandle,
+    out_buf: *mut LgByteBuf,
+) -> i32 {
+    if handle.is_null() || out_buf.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    let mut lgb = (*handle).inner.to_lgb_bytes();
+    let res = LgByteBuf {
+        ptr: lgb.as_mut_ptr(),
+        len: lgb.len(),
+        cap: lgb.capacity(),
+    };
+    std::mem::forget(lgb);
+    *out_buf = res;
+    LgStatus::Ok as i32
+}
+
+/// Reset a `ChoreoState` to initial start states & zero latches for `handle`.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_choreo_reset(
+    handle: *const LgGuardHandle,
+    choreo_state: *mut ChoreoState,
+) {
+    if handle.is_null() || choreo_state.is_null() {
+        return;
+    }
+    (*choreo_state).reset_for_rules(&(*handle).inner.choreo_rules);
+}
+
+/// Reset per-turn choreography DFA cursors while preserving unlocked `latches`.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_choreo_reset_turn(
+    handle: *const LgGuardHandle,
+    choreo_state: *mut ChoreoState,
+) {
+    if handle.is_null() || choreo_state.is_null() {
+        return;
+    }
+    (*choreo_state).reset_turn(&(*handle).inner.choreo_rules);
+}
+
+/// Advance `ChoreoState` across a single committed token (`is_prompt` distinguishes prompt vs output).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_choreo_accept_token(
+    handle: *const LgGuardHandle,
+    choreo_state: *mut ChoreoState,
+    token_id: i32,
+    is_prompt: bool,
+) {
+    if handle.is_null() || choreo_state.is_null() {
+        return;
+    }
+    let g = &(*handle).inner;
+    let before = (*choreo_state).latches;
+    accept_choreo_token(
+        &g.choreo_rules,
+        &g.tok_offsets,
+        &g.tok_bytes,
+        g.vocab_size,
+        &mut *choreo_state,
+        token_id,
+        is_prompt,
+    );
+    let mut newly = (*choreo_state).latches & !before;
+    while newly != 0 {
+        let r = newly.trailing_zeros() as i32;
+        (*handle)
+            .telemetry
+            .record(LgEventKind::ChoreoUnlock, 0, r, if is_prompt { 1 } else { 0 });
+        newly &= newly - 1;
+    }
+}
+
+/// Advance `ChoreoState` across a slice of committed token IDs.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_choreo_accept_tokens(
+    handle: *const LgGuardHandle,
+    choreo_state: *mut ChoreoState,
+    token_ids: *const i32,
+    count: usize,
+    is_prompt: bool,
+) {
+    if handle.is_null() || choreo_state.is_null() || token_ids.is_null() || count == 0 {
+        return;
+    }
+    let g = &(*handle).inner;
+    let ids = slice::from_raw_parts(token_ids, count);
+    let cst = &mut *choreo_state;
+    let before = cst.latches;
+    for &tid in ids {
+        accept_choreo_token(
+            &g.choreo_rules,
+            &g.tok_offsets,
+            &g.tok_bytes,
+            g.vocab_size,
+            cst,
+            tid,
+            is_prompt,
+        );
+    }
+    let mut newly = cst.latches & !before;
+    while newly != 0 {
+        let r = newly.trailing_zeros() as i32;
+        (*handle)
+            .telemetry
+            .record(LgEventKind::ChoreoUnlock, 0, r, if is_prompt { 1 } else { 0 });
+        newly &= newly - 1;
+    }
+}
+
+/// Apply base `block:` AND currently-locked `require_prior` ban masks in-place to `logits`.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_apply_dense_choreo_f32(
+    handle: *const LgGuardHandle,
+    state: i32,
+    choreo_state: *const ChoreoState,
+    logits: *mut f32,
+    vocab_size: usize,
+    dead_end_count_inout: *mut u64,
+) -> usize {
+    if handle.is_null() || logits.is_null() || vocab_size == 0 {
+        return 0;
+    }
+    let mut st = LgStream {
+        state,
+        dead_end_count: if dead_end_count_inout.is_null() {
+            0
+        } else {
+            *dead_end_count_inout
+        },
+    };
+    let logits_s = slice::from_raw_parts_mut(logits, vocab_size);
+    let choreo_opt = if choreo_state.is_null() {
+        None
+    } else {
+        Some(&*choreo_state)
+    };
+    let masked = apply_dense_with_telemetry_f32(
+        &(*handle).inner,
+        &mut st,
+        choreo_opt,
+        Some(&(*handle).telemetry),
+        0,
+        logits_s,
+    );
+    if !dead_end_count_inout.is_null() {
+        *dead_end_count_inout = st.dead_end_count;
+    }
+    masked
+}
+
+/// Return the UTF-8 rule `id` string for `require_prior[rule_idx]` (freed via `lg_rust_bytes_free`).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_choreo_rule_id(
+    handle: *const LgGuardHandle,
+    rule_idx: usize,
+    out_buf: *mut LgByteBuf,
+) -> i32 {
+    if handle.is_null() || out_buf.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    let rules = &(*handle).inner.choreo_rules;
+    if rule_idx >= rules.len() {
+        return LgStatus::ErrCorruptBounds as i32;
+    }
+    let mut bytes = rules[rule_idx].id.as_bytes().to_vec();
+    let res = LgByteBuf {
+        ptr: bytes.as_mut_ptr(),
+        len: bytes.len(),
+        cap: bytes.capacity(),
+    };
+    std::mem::forget(bytes);
+    *out_buf = res;
+    LgStatus::Ok as i32
+}
+
+/// Programmatically unlock (`unlocked=true`) or re-lock (`unlocked=false`) a `require_prior` rule.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_choreo_set_latch(
+    handle: *const LgGuardHandle,
+    choreo_state: *mut ChoreoState,
+    rule_idx: usize,
+    unlocked: bool,
+) -> i32 {
+    if handle.is_null() || choreo_state.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    if (*choreo_state).set_latch(&(*handle).inner.choreo_rules, rule_idx, unlocked) {
+        (*handle).telemetry.record(
+            if unlocked {
+                LgEventKind::ChoreoUnlock
+            } else {
+                LgEventKind::ChoreoLock
+            },
+            0,
+            rule_idx as i32,
+            2, // external
+        );
+        LgStatus::Ok as i32
+    } else {
+        LgStatus::ErrCorruptBounds as i32
+    }
+}
+
+/// Enable or disable lock-free telemetry ring recording on `handle`.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_telemetry_set_enabled(
+    handle: *const LgGuardHandle,
+    enabled: bool,
+) {
+    if !handle.is_null() {
+        (*handle).telemetry.set_enabled(enabled);
+    }
+}
+
+/// Drain up to `max_events` pending events from `handle`'s ring buffer.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_telemetry_drain(
+    handle: *const LgGuardHandle,
+    out_events: *mut LgTelemetryEvent,
+    max_events: usize,
+) -> usize {
+    if handle.is_null() || out_events.is_null() || max_events == 0 {
+        return 0;
+    }
+    let slice = slice::from_raw_parts_mut(out_events, max_events);
+    (*handle).telemetry.drain(slice)
+}
+
+/// Read a consistent snapshot of `handle`'s atomic telemetry counters.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_telemetry_counters(
+    handle: *const LgGuardHandle,
+    out_counters: *mut LgTelemetryCounters,
+) {
+    if handle.is_null() || out_counters.is_null() {
+        return;
+    }
+    *out_counters = (*handle).telemetry.counters();
+}
+
+/// Reset telemetry counters and discard pending ring entries.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_telemetry_reset(handle: *const LgGuardHandle) {
+    if !handle.is_null() {
+        (*handle).telemetry.reset();
+    }
+}

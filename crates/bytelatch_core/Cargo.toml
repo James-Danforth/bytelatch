@@ -1,0 +1,20 @@
+[package]
+name = "bytelatch_core"
+version = "0.4.0"
+edition = "2021"
+description = "Sub-microsecond Rust byte-DFA compiler, GGUF reader, and in-place LLM logit circuit breaker"
+license = "MIT"
+repository = "https://github.com/James-Danforth/bytelatch"
+
+[lib]
+name = "bytelatch_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "bytelatch"
+path = "src/main.rs"
+
+[dependencies]
+rayon = "1.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml = "0.9"

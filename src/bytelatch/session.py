@@ -1,0 +1,405 @@
+"""Framework-free Direct Native `GuardSession` backed 100% by Rust `bytelatch_core`."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, overload
+
+import numpy as np
+import numpy.typing as npt
+
+from bytelatch._rust import _LOG2_E, ChoreoState, DeviceGuard, EntropyState, RustGuard
+from bytelatch.vocab import extract_tokenizer_csr
+
+if TYPE_CHECKING:
+    import torch
+
+    from bytelatch.semantic import SemanticHook
+    from bytelatch.telemetry import TelemetryCounters, TelemetryEvent, TelemetryExporter
+
+
+class GuardSession:
+    """Stateful multi-stream native logit circuit breaker (NumPy & PyTorch CPU/GPU)."""
+
+    def __init__(
+        self,
+        guard: RustGuard,
+        *,
+        num_streams: int = 1,
+        semantic_hook: SemanticHook | None = None,
+        telemetry: bool = False,
+        telemetry_file_path: str | os.PathLike[str] | None = None,
+        telemetry_interval_ms: int = 50,
+    ) -> None:
+        if num_streams < 1:
+            raise ValueError(f"num_streams must be >= 1, got {num_streams}")
+        self.guard = guard
+        self.semantic_hook = semantic_hook
+        self.telemetry_exporter: TelemetryExporter | None = None
+        self._num_streams = num_streams
+        self._states: list[int] = [guard.start_text] * num_streams
+        self._cursors: list[int] = [0] * num_streams
+        self._entropy_states: list[EntropyState] = [EntropyState() for _ in range(num_streams)]
+        self._choreo_states: list[ChoreoState] = [
+            guard.new_choreo_state() for _ in range(num_streams)
+        ]
+        self._device_guards: dict[str, DeviceGuard] = {}
+        if telemetry or telemetry_file_path is not None:
+            self.enable_telemetry(
+                file_path=telemetry_file_path, interval_ms=telemetry_interval_ms
+            )
+
+    @classmethod
+    def from_policy(
+        cls,
+        policy: str | os.PathLike[str],
+        tokenizer_or_gguf: object | str | os.PathLike[str],
+        *,
+        vocab_size: int | None = None,
+        eos_token_id: int | None = None,
+        num_streams: int = 1,
+    ) -> GuardSession:
+        if isinstance(tokenizer_or_gguf, (str, os.PathLike)) and str(tokenizer_or_gguf).lower().endswith(".gguf"):
+            guard = RustGuard.from_yaml_and_gguf(
+                policy, tokenizer_or_gguf, vocab_size=vocab_size, eos_token_id=eos_token_id
+            )
+            return cls(guard, num_streams=num_streams)
+
+        tok_offsets, tok_bytes, v_sz, eos_id = extract_tokenizer_csr(
+            tokenizer_or_gguf, vocab_size=vocab_size, eos_token_id=eos_token_id
+        )
+        guard = RustGuard.from_yaml_and_vocab(
+            policy, tok_offsets, tok_bytes, vocab_size=v_sz, eos_token_id=eos_id
+        )
+        return cls(guard, num_streams=num_streams)
+
+    @classmethod
+    def from_lgb(cls, lgb_path: str | os.PathLike[str], *, num_streams: int = 1) -> GuardSession:
+        return cls(RustGuard.from_lgb_file(Path(lgb_path)), num_streams=num_streams)
+
+    @property
+    def num_streams(self) -> int:
+        return self._num_streams
+
+    @property
+    def dead_end_count(self) -> int:
+        return self.guard.dead_end_count
+
+    def last_entropy(self, stream_idx: int = 0, *, unit: str | None = None) -> float:
+        u = unit or self.guard.entropy_unit
+        val = float(self._entropy_states[stream_idx].last_entropy_nats)
+        return val * _LOG2_E if u == "bits" else val
+
+    def rolling_entropy(self, stream_idx: int = 0, *, unit: str | None = None) -> float:
+        u = unit or self.guard.entropy_unit
+        val = float(self._entropy_states[stream_idx].rolling_mean_nats)
+        return val * _LOG2_E if u == "bits" else val
+
+    def entropy_tripped(self, stream_idx: int = 0) -> bool:
+        return bool(self._entropy_states[stream_idx].tripped)
+
+    def choreo_latches(self, stream_idx: int = 0) -> int:
+        """Return the raw 32-bit `require_prior` unlock bitmask for `stream_idx`."""
+        return int(self._choreo_states[stream_idx].latches)
+
+    def _resolve_rule_idx(self, rule: int | str) -> int:
+        if isinstance(rule, str):
+            try:
+                return self.guard.choreo_rule_ids.index(rule)
+            except ValueError as exc:
+                raise KeyError(f"Unknown require_prior rule id: {rule!r}") from exc
+        return int(rule)
+
+    def is_rule_unlocked(self, rule: int | str, stream_idx: int = 0) -> bool:
+        """Return True if `require_prior` rule (by index or string `id`) is unlocked."""
+        return self._choreo_states[stream_idx].is_unlocked(self._resolve_rule_idx(rule))
+
+    def unlock_rule(self, rule: int | str, stream_idx: int = 0) -> None:
+        """Programmatically unlock a `require_prior` rule (e.g. after a verified tool call)."""
+        self.guard.set_choreo_latch(
+            self._choreo_states[stream_idx], self._resolve_rule_idx(rule), unlocked=True
+        )
+
+    def lock_rule(self, rule: int | str, stream_idx: int = 0) -> None:
+        """Programmatically re-lock a `require_prior` rule."""
+        self.guard.set_choreo_latch(
+            self._choreo_states[stream_idx], self._resolve_rule_idx(rule), unlocked=False
+        )
+
+    def unlocked_rules(self, stream_idx: int = 0) -> list[str]:
+        """Return the list of unlocked `require_prior` rule IDs for `stream_idx`."""
+        cst = self._choreo_states[stream_idx]
+        return [rid for i, rid in enumerate(self.guard.choreo_rule_ids) if cst.is_unlocked(i)]
+
+    def accept_prompt(
+        self,
+        tokens: int | Sequence[int] | npt.NDArray[np.integer[Any]],
+        *,
+        stream_idx: int = 0,
+    ) -> None:
+        """Start a new turn (resetting per-turn DFA/entropy while keeping latches) and scan prompt."""
+        self.reset(stream_idx, keep_latches=True)
+        if self.guard.num_choreo_rules == 0:
+            return
+        if isinstance(tokens, (int, np.integer)):
+            self.guard.accept_choreo_token(
+                self._choreo_states[stream_idx], int(tokens), is_prompt=True
+            )
+            return
+        arr = np.asarray(tokens, dtype=np.int32).ravel()
+        if arr.size > 0:
+            self.guard.accept_choreo_tokens(
+                self._choreo_states[stream_idx], arr, is_prompt=True
+            )
+
+    def feed_semantic_text(self, delta: str) -> None:
+        """Non-blocking feed of decoded text delta into the attached `SemanticHook`."""
+        if self.semantic_hook is not None:
+            self.semantic_hook.submit_text(delta)
+
+    def enable_telemetry(
+        self,
+        *,
+        file_path: str | os.PathLike[str] | None = None,
+        interval_ms: int = 50,
+        otel_enabled: bool = True,
+        on_event: Any | None = None,
+    ) -> TelemetryExporter:
+        """Start background zero-sync telemetry draining into `logging`, optional file, & OTel API."""
+        from bytelatch.telemetry import TelemetryExporter
+
+        if self.telemetry_exporter is not None:
+            self.telemetry_exporter.close()
+        self.telemetry_exporter = TelemetryExporter(
+            self.guard,
+            interval_ms=interval_ms,
+            file_path=file_path,
+            otel_enabled=otel_enabled,
+            on_event=on_event,
+        )
+        return self.telemetry_exporter
+
+    def telemetry_counters(self) -> TelemetryCounters:
+        """Return a snapshot of Rust atomic telemetry counters (with `.to_prometheus_text()`)."""
+        from bytelatch.telemetry import _counters_from_raw
+
+        return _counters_from_raw(self.guard.telemetry_counters())
+
+    def flush_telemetry(self) -> list[TelemetryEvent]:
+        """Synchronously drain any queued telemetry events."""
+        if self.telemetry_exporter is not None:
+            return self.telemetry_exporter.flush()
+        return []
+
+    def close(self) -> None:
+        if self.telemetry_exporter is not None:
+            self.telemetry_exporter.close()
+            self.telemetry_exporter = None
+        if self.semantic_hook is not None:
+            self.semantic_hook.close()
+
+    def resize(self, num_streams: int) -> None:
+        if num_streams < 1:
+            raise ValueError(f"num_streams must be >= 1, got {num_streams}")
+        if num_streams > self._num_streams:
+            extra = num_streams - self._num_streams
+            self._states.extend([self.guard.start_text] * extra)
+            self._cursors.extend([0] * extra)
+            self._entropy_states.extend(EntropyState() for _ in range(extra))
+            self._choreo_states.extend(self.guard.new_choreo_state() for _ in range(extra))
+        elif num_streams < self._num_streams:
+            self._states = self._states[:num_streams]
+            self._cursors = self._cursors[:num_streams]
+            self._entropy_states = self._entropy_states[:num_streams]
+            self._choreo_states = self._choreo_states[:num_streams]
+        self._num_streams = num_streams
+
+    def reset(self, stream_idx: int | None = None, *, keep_latches: bool = False) -> None:
+        """Reset stream state. Pass `keep_latches=True` to reset a turn while keeping unlocked rules."""
+        if stream_idx is None:
+            for i in range(self._num_streams):
+                self._states[i] = self.guard.start_text
+                self._cursors[i] = 0
+                self._entropy_states[i].reset()
+                self.guard.reset_choreo_state(self._choreo_states[i], keep_latches=keep_latches)
+            if self.semantic_hook is not None and not keep_latches:
+                self.semantic_hook.reset()
+        else:
+            self._states[stream_idx] = self.guard.start_text
+            self._cursors[stream_idx] = 0
+            self._entropy_states[stream_idx].reset()
+            self.guard.reset_choreo_state(
+                self._choreo_states[stream_idx], keep_latches=keep_latches
+            )
+
+    def state(self, stream_idx: int = 0) -> int:
+        return self._states[stream_idx]
+
+    def accept(
+        self,
+        tokens: int | Sequence[int] | npt.NDArray[np.integer[Any]],
+        *,
+        stream_idx: int = 0,
+    ) -> int:
+        eos = self.guard.eos_token_id
+        if isinstance(tokens, (int, np.integer)):
+            tid = int(tokens)
+            if eos >= 0 and tid == eos:
+                self.reset(stream_idx, keep_latches=True)
+                return self._states[stream_idx]
+            q = self.guard.accept_token(self._states[stream_idx], tid)
+            self._states[stream_idx] = q
+            self._cursors[stream_idx] += 1
+            if self.guard.num_choreo_rules > 0:
+                self.guard.accept_choreo_token(
+                    self._choreo_states[stream_idx], tid, is_prompt=False
+                )
+            return q
+        arr = np.asarray(tokens, dtype=np.int32).ravel()
+        if arr.size == 0:
+            return self._states[stream_idx]
+        if eos >= 0 and int(arr[-1]) == eos:
+            if arr.size > 1:
+                self.guard.accept_tokens(self._states[stream_idx], arr[:-1])
+                if self.guard.num_choreo_rules > 0:
+                    self.guard.accept_choreo_tokens(
+                        self._choreo_states[stream_idx], arr[:-1], is_prompt=False
+                    )
+            self.reset(stream_idx, keep_latches=True)
+            return self._states[stream_idx]
+        q = self.guard.accept_tokens(self._states[stream_idx], arr)
+        self._states[stream_idx] = q
+        self._cursors[stream_idx] += int(arr.size)
+        if self.guard.num_choreo_rules > 0:
+            self.guard.accept_choreo_tokens(
+                self._choreo_states[stream_idx], arr, is_prompt=False
+            )
+        return q
+
+    def sync_output_ids(
+        self,
+        output_ids: Sequence[int] | npt.NDArray[np.integer[Any]],
+        *,
+        stream_idx: int = 0,
+    ) -> int:
+        cur_len = len(output_ids)
+        cursor = self._cursors[stream_idx]
+        if cur_len < cursor:
+            self.reset(stream_idx, keep_latches=True)
+            cursor = 0
+        if cur_len == cursor:
+            return self._states[stream_idx]
+        arr = np.asarray(output_ids[cursor:cur_len], dtype=np.int32).ravel()
+        q = self.guard.accept_tokens(self._states[stream_idx], arr)
+        self._states[stream_idx] = q
+        self._cursors[stream_idx] = cur_len
+        if self.guard.num_choreo_rules > 0:
+            self.guard.accept_choreo_tokens(
+                self._choreo_states[stream_idx], arr, is_prompt=False
+            )
+        return q
+
+    def _get_device_guard(self, device: torch.device) -> DeviceGuard:
+        key = str(device)
+        dg = self._device_guards.get(key)
+        if dg is None:
+            dg = self.guard.to_device(device)
+            self._device_guards[key] = dg
+        return dg
+
+    @overload
+    def apply(
+        self, logits: npt.NDArray[np.float32], *, stream_indices: Sequence[int] | None = None
+    ) -> npt.NDArray[np.float32]: ...
+
+    @overload
+    def apply(
+        self, logits: torch.Tensor, *, stream_indices: Sequence[int] | None = None
+    ) -> torch.Tensor: ...
+
+    def apply(
+        self,
+        logits: npt.NDArray[np.float32] | torch.Tensor,
+        *,
+        stream_indices: Sequence[int] | None = None,
+    ) -> npt.NDArray[np.float32] | torch.Tensor:
+        if isinstance(logits, np.ndarray):
+            sem_force = (
+                self.semantic_hook is not None
+                and self.semantic_hook.force_eos
+                and self.semantic_hook.triggered
+                and self.guard.eos_token_id >= 0
+            )
+            if logits.ndim == 1:
+                idx = 0 if stream_indices is None else int(stream_indices[0])
+                if sem_force and self.guard.eos_token_id < logits.shape[0]:
+                    logits[:] = -np.inf
+                    logits[self.guard.eos_token_id] = 0.0
+                    return logits
+                if self.guard.num_choreo_rules > 0:
+                    self.guard.apply_dense_1d_choreo(
+                        self._states[idx], self._choreo_states[idx], logits
+                    )
+                else:
+                    self.guard.apply_dense_1d(self._states[idx], logits)
+                if self.guard.entropy_enabled:
+                    self.guard.apply_entropy_1d(self._entropy_states[idx], logits)
+                return logits
+            if logits.ndim == 2:
+                b = int(logits.shape[0])
+                indices = list(range(b)) if stream_indices is None else [int(i) for i in stream_indices]
+                if sem_force and self.guard.eos_token_id < logits.shape[1]:
+                    logits[:] = -np.inf
+                    logits[:, self.guard.eos_token_id] = 0.0
+                    return logits
+                if self.guard.num_choreo_rules > 0:
+                    for r, idx in enumerate(indices):
+                        if idx >= 0:
+                            self.guard.apply_dense_1d_choreo(
+                                self._states[idx], self._choreo_states[idx], logits[r]
+                            )
+                else:
+                    row_states = np.fromiter(
+                        (self._states[i] if i >= 0 else -1 for i in indices),
+                        dtype=np.int32,
+                        count=b,
+                    )
+                    self.guard.apply_dense_batch(row_states, logits)
+                if self.guard.entropy_enabled:
+                    for r, idx in enumerate(indices):
+                        if idx >= 0:
+                            self.guard.apply_entropy_1d(self._entropy_states[idx], logits[r])
+                return logits
+            raise ValueError(f"Expected 1D or 2D logits array, got shape {logits.shape}")
+
+        import torch
+
+        if not isinstance(logits, torch.Tensor):
+            raise TypeError(f"Unsupported logits type: {type(logits).__name__}")
+
+        logits_2d = logits.unsqueeze(0) if logits.ndim == 1 else logits
+        if logits_2d.ndim != 2:
+            raise ValueError(f"Expected 1D or 2D logits tensor, got shape {tuple(logits.shape)}")
+
+        b = int(logits_2d.shape[0])
+        indices = range(b) if stream_indices is None else stream_indices
+        row_states_np = np.fromiter(
+            (self._states[i] if i >= 0 else -1 for i in indices),
+            dtype=np.int32,
+            count=b,
+        )
+
+        # Zero-copy CPU torch.Tensor -> Rust native engine!
+        if logits_2d.device.type == "cpu" and logits_2d.dtype == torch.float32 and logits_2d.is_contiguous():
+            self.guard.apply_dense_batch(row_states_np, logits_2d.numpy())
+            return logits
+
+        # GPU VRAM tensor -> zero-sync Triton kernels!
+        dg = self._get_device_guard(logits_2d.device)
+        row_states_t = torch.from_numpy(row_states_np).to(logits_2d.device, non_blocking=True)
+        from bytelatch.runtime import triton_kernels
+
+        triton_kernels.apply_ban_mask(logits_2d, row_states_t, dg)
+        return logits

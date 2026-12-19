@@ -1,0 +1,682 @@
+//! Declarative `guard.yml` v0.1 parser, strict validator, and pure-Rust SHA-256.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+use serde_yaml::Value;
+
+use crate::choreography::{ChoreoScope, RequirePriorRule, MAX_CHOREO_RULES};
+use crate::entropy::{EntropyConfig, EntropyUnit, MAX_ENTROPY_WINDOW};
+use crate::lgb::DeadEndMode;
+
+pub const MAX_POLICY_FILE_BYTES: usize = 1024 * 1024; // 1 MiB
+pub const MAX_WORDS: usize = 10_000;
+pub const MAX_WORD_BYTES: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordBoundary {
+    None,
+    Left,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlockRules {
+    pub words: Vec<String>,
+    pub case_sensitive: bool,
+    pub normalize_whitespace: bool,
+    pub word_boundary: WordBoundary,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub max_dfa_states: usize,
+    pub max_ban_table_mb: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_dfa_states: 4096,
+            max_ban_table_mb: 256,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub version: String,
+    pub block: BlockRules,
+    pub entropy: EntropyConfig,
+    pub require_prior: Vec<RequirePriorRule>,
+    pub allow_opt_out: bool,
+    pub on_dead_end: DeadEndMode,
+    pub limits: Limits,
+    pub log_level: String,
+    pub source_path: Option<String>,
+    pub sha256_bytes: [u8; 32],
+    pub sha256_hex: String,
+}
+
+/// Pure-Rust SHA-256 (FIPS 180-4) with zero external crate dependencies.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    s
+}
+
+fn check_unknown_keys(
+    map: &serde_yaml::Mapping,
+    allowed: &[&str],
+    prefix: &str,
+) -> Result<(), String> {
+    for (k, _) in map {
+        let Some(ks) = k.as_str() else {
+            return Err(format!("{prefix}: mapping keys must be strings"));
+        };
+        if ks == "policy_path_env" && prefix.is_empty() {
+            return Err(
+                "policy_path_env is not supported; set the BYTELATCH_POLICY environment variable instead"
+                    .to_string(),
+            );
+        }
+        if prefix.is_empty() && ks == "semantic" {
+            return Err(
+                "'semantic' hooks are configured at runtime via GuardSession(semantic_hook=...)"
+                    .to_string(),
+            );
+        }
+        if !allowed.contains(&ks) {
+            let full = if prefix.is_empty() {
+                ks.to_string()
+            } else {
+                format!("{prefix}.{ks}")
+            };
+            return Err(format!(
+                "Unknown policy key '{full}' (valid keys: {})",
+                allowed.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn req_bool(map: &serde_yaml::Mapping, key: &str, default: bool, path: &str) -> Result<bool, String> {
+    match map.get(Value::String(key.to_string())) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{path}: expected boolean")),
+    }
+}
+
+fn req_usize(
+    map: &serde_yaml::Mapping,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+    path: &str,
+) -> Result<usize, String> {
+    match map.get(Value::String(key.to_string())) {
+        None => Ok(default),
+        Some(Value::Number(n)) => {
+            let Some(v) = n.as_u64() else {
+                return Err(format!("{path}: expected integer in [{min}, {max}]"));
+            };
+            let v = v as usize;
+            if v < min || v > max {
+                return Err(format!("{path}: value {v} out of range [{min}, {max}]"));
+            }
+            Ok(v)
+        }
+        Some(_) => Err(format!("{path}: expected integer in [{min}, {max}]")),
+    }
+}
+
+/// Parse and strictly validate a `guard.yml` v0.1 YAML string.
+pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, String> {
+    let raw_bytes = text.as_bytes();
+    if raw_bytes.len() > MAX_POLICY_FILE_BYTES {
+        return Err(format!(
+            "Policy exceeds maximum size of {} bytes",
+            MAX_POLICY_FILE_BYTES
+        ));
+    }
+    let clean_text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let root: Value = serde_yaml::from_str(clean_text).map_err(|e| format!("Invalid YAML: {e}"))?;
+    let Some(root_map) = root.as_mapping() else {
+        return Err("Policy root must be a YAML mapping".to_string());
+    };
+
+    check_unknown_keys(
+        root_map,
+        &[
+            "version",
+            "block",
+            "entropy",
+            "require_prior",
+            "request_overrides",
+            "on_dead_end",
+            "limits",
+            "telemetry",
+        ],
+        "",
+    )?;
+
+    // version: accept "0.1", "0.2", "0.3", or "0.4"
+    let version = match root_map.get(Value::String("version".to_string())) {
+        None => return Err("version: required field is missing".to_string()),
+        Some(Value::Number(_)) => {
+            return Err("version: must be a string; quote the version: \"0.4\"".to_string());
+        }
+        Some(Value::String(s)) if matches!(s.as_str(), "0.1" | "0.2" | "0.3" | "0.4") => s.clone(),
+        Some(Value::String(s)) => {
+            return Err(format!(
+                "version: unsupported schema version '{s}' (supported: \"0.1\", \"0.2\", \"0.3\", \"0.4\")"
+            ));
+        }
+        Some(_) => {
+            return Err("version: must be string \"0.1\", \"0.2\", \"0.3\", or \"0.4\"".to_string())
+        }
+    };
+
+    // entropy (optional; supported in v0.2+)
+    let mut entropy = EntropyConfig::default();
+    if let Some(ent_val) = root_map.get(Value::String("entropy".to_string())) {
+        let Some(ent_map) = ent_val.as_mapping() else {
+            return Err("entropy: must be a mapping".to_string());
+        };
+        check_unknown_keys(
+            ent_map,
+            &[
+                "enabled",
+                "max_token_entropy",
+                "unit",
+                "window_tokens",
+                "min_output_tokens",
+                "action",
+            ],
+            "entropy",
+        )?;
+        let enabled = req_bool(ent_map, "enabled", true, "entropy.enabled")?;
+        let unit = match ent_map.get(Value::String("unit".to_string())) {
+            None => EntropyUnit::Nats,
+            Some(Value::String(s)) if s == "nats" => EntropyUnit::Nats,
+            Some(Value::String(s)) if s == "bits" => EntropyUnit::Bits,
+            Some(_) => return Err("entropy.unit: must be 'nats' or 'bits'".to_string()),
+        };
+        let max_val = match ent_map.get(Value::String("max_token_entropy".to_string())) {
+            None if !enabled => f32::INFINITY,
+            None => return Err("entropy.max_token_entropy: required float > 0".to_string()),
+            Some(Value::Number(n)) => {
+                let Some(f) = n.as_f64() else {
+                    return Err("entropy.max_token_entropy: expected positive number".to_string());
+                };
+                if !(f > 0.0 && f.is_finite()) {
+                    return Err("entropy.max_token_entropy: must be finite and > 0".to_string());
+                }
+                f as f32
+            }
+            Some(_) => return Err("entropy.max_token_entropy: expected positive number".to_string()),
+        };
+        let window_tokens = req_usize(
+            ent_map,
+            "window_tokens",
+            8,
+            1,
+            MAX_ENTROPY_WINDOW,
+            "entropy.window_tokens",
+        )? as u32;
+        let min_output_tokens = req_usize(
+            ent_map,
+            "min_output_tokens",
+            16,
+            0,
+            4096,
+            "entropy.min_output_tokens",
+        )? as u32;
+        if let Some(act) = ent_map.get(Value::String("action".to_string())) {
+            if act.as_str() != Some("force_eos") {
+                return Err("entropy.action: only 'force_eos' is supported in v0.2".to_string());
+            }
+        }
+        let max_nats = match unit {
+            EntropyUnit::Nats => max_val,
+            EntropyUnit::Bits => max_val * std::f32::consts::LN_2,
+        };
+        entropy = EntropyConfig {
+            enabled,
+            max_entropy_nats: max_nats,
+            unit,
+            window_tokens,
+            min_output_tokens,
+        };
+    }
+
+    // require_prior (optional; supported in v0.3+)
+    let mut require_prior: Vec<RequirePriorRule> = Vec::new();
+    if let Some(rp_val) = root_map.get(Value::String("require_prior".to_string())) {
+        let Some(rp_seq) = rp_val.as_sequence() else {
+            return Err("require_prior: must be a list of rule mappings".to_string());
+        };
+        if rp_seq.len() > MAX_CHOREO_RULES {
+            return Err(format!(
+                "require_prior: at most {MAX_CHOREO_RULES} rules supported (got {})",
+                rp_seq.len()
+            ));
+        }
+        let parse_str_or_list = |val: &Value, normalize_ws: bool, path: &str| -> Result<Vec<String>, String> {
+            let raw_items: Vec<&Value> = match val {
+                Value::String(_) => vec![val],
+                Value::Sequence(seq) => seq.iter().collect(),
+                _ => return Err(format!("{path}: expected string or list of strings")),
+            };
+            if raw_items.is_empty() {
+                return Err(format!("{path}: must not be empty"));
+            }
+            let mut out = Vec::with_capacity(raw_items.len());
+            let mut seen = HashSet::new();
+            for (j, item) in raw_items.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("{path}[{j}]: must be a string"));
+                };
+                if s.contains('\0') {
+                    return Err(format!("{path}[{j}]: must not contain NUL byte"));
+                }
+                if s.len() > MAX_WORD_BYTES {
+                    return Err(format!("{path}[{j}]: exceeds {MAX_WORD_BYTES} UTF-8 bytes"));
+                }
+                if s.trim().is_empty() {
+                    return Err(format!("{path}[{j}]: must not be empty or whitespace-only"));
+                }
+                let cleaned = if normalize_ws {
+                    s.trim().to_string()
+                } else {
+                    s.to_string()
+                };
+                if seen.insert(cleaned.clone()) {
+                    out.push(cleaned);
+                }
+            }
+            Ok(out)
+        };
+
+        for (idx, item) in rp_seq.iter().enumerate() {
+            let prefix = format!("require_prior[{idx}]");
+            let Some(rmap) = item.as_mapping() else {
+                return Err(format!("{prefix}: must be a mapping"));
+            };
+            check_unknown_keys(
+                rmap,
+                &[
+                    "id",
+                    "prior",
+                    "block",
+                    "case_sensitive",
+                    "normalize_whitespace",
+                    "word_boundary",
+                    "scope",
+                ],
+                &prefix,
+            )?;
+            let id = match rmap.get(Value::String("id".to_string())) {
+                None => format!("rule_{idx}"),
+                Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 256 => s.clone(),
+                Some(_) => return Err(format!("{prefix}.id: must be a non-empty string (<= 256 bytes)")),
+            };
+            let case_sensitive = req_bool(rmap, "case_sensitive", false, &format!("{prefix}.case_sensitive"))?;
+            let normalize_whitespace = req_bool(
+                rmap,
+                "normalize_whitespace",
+                true,
+                &format!("{prefix}.normalize_whitespace"),
+            )?;
+            let word_boundary = match rmap.get(Value::String("word_boundary".to_string())) {
+                None => WordBoundary::None,
+                Some(Value::String(s)) if s == "none" => WordBoundary::None,
+                Some(Value::String(s)) if s == "left" => WordBoundary::Left,
+                Some(_) => return Err(format!("{prefix}.word_boundary: must be 'none' or 'left'")),
+            };
+            let scope = match rmap.get(Value::String("scope".to_string())) {
+                None => ChoreoScope::Output,
+                Some(Value::String(s)) if s == "output" => ChoreoScope::Output,
+                Some(Value::String(s)) if s == "prompt_and_output" => ChoreoScope::PromptAndOutput,
+                Some(Value::String(s)) if s == "external" => ChoreoScope::External,
+                Some(_) => {
+                    return Err(format!(
+                        "{prefix}.scope: must be 'output', 'prompt_and_output', or 'external'"
+                    ))
+                }
+            };
+            let prior_words = match rmap.get(Value::String("prior".to_string())) {
+                Some(prior_val) => {
+                    parse_str_or_list(prior_val, normalize_whitespace, &format!("{prefix}.prior"))?
+                }
+                None if scope == ChoreoScope::External => Vec::new(),
+                None => return Err(format!("{prefix}.prior: required field is missing")),
+            };
+            let Some(block_val) = rmap.get(Value::String("block".to_string())) else {
+                return Err(format!("{prefix}.block: required field is missing"));
+            };
+            let block_words = parse_str_or_list(block_val, normalize_whitespace, &format!("{prefix}.block"))?;
+
+            require_prior.push(RequirePriorRule {
+                id,
+                prior: BlockRules {
+                    words: prior_words,
+                    case_sensitive,
+                    normalize_whitespace,
+                    word_boundary,
+                },
+                block: BlockRules {
+                    words: block_words,
+                    case_sensitive,
+                    normalize_whitespace,
+                    word_boundary,
+                },
+                scope,
+            });
+        }
+    }
+
+    // block (required unless entropy.enabled or require_prior is configured)
+    let block = if let Some(block_val) = root_map.get(Value::String("block".to_string())) {
+        let Some(block_map) = block_val.as_mapping() else {
+            return Err("block: must be a mapping".to_string());
+        };
+        check_unknown_keys(
+            block_map,
+            &[
+                "words",
+                "case_sensitive",
+                "normalize_whitespace",
+                "word_boundary",
+                "match_leading_space",
+            ],
+            "block",
+        )?;
+
+        let case_sensitive = req_bool(block_map, "case_sensitive", false, "block.case_sensitive")?;
+        let normalize_whitespace = req_bool(
+            block_map,
+            "normalize_whitespace",
+            true,
+            "block.normalize_whitespace",
+        )?;
+        let _match_leading_space = req_bool(
+            block_map,
+            "match_leading_space",
+            true,
+            "block.match_leading_space",
+        )?;
+
+        let word_boundary = match block_map.get(Value::String("word_boundary".to_string())) {
+            None => WordBoundary::None,
+            Some(Value::String(s)) if s == "none" => WordBoundary::None,
+            Some(Value::String(s)) if s == "left" => WordBoundary::Left,
+            Some(_) => return Err("block.word_boundary: must be 'none' or 'left'".to_string()),
+        };
+
+        let Some(words_val) = block_map.get(Value::String("words".to_string())) else {
+            return Err("block.words: required non-empty list is missing".to_string());
+        };
+        let Some(words_seq) = words_val.as_sequence() else {
+            return Err("block.words: must be a list of strings".to_string());
+        };
+        if words_seq.is_empty() || words_seq.len() > MAX_WORDS {
+            return Err(format!(
+                "block.words: must contain between 1 and {MAX_WORDS} entries"
+            ));
+        }
+
+        let mut words = Vec::with_capacity(words_seq.len());
+        let mut seen = HashSet::new();
+        for (idx, item) in words_seq.iter().enumerate() {
+            let Some(s) = item.as_str() else {
+                return Err(format!("block.words[{idx}]: must be a string"));
+            };
+            if s.contains('\0') {
+                return Err(format!("block.words[{idx}]: must not contain NUL byte"));
+            }
+            if s.len() > MAX_WORD_BYTES {
+                return Err(format!(
+                    "block.words[{idx}]: exceeds {MAX_WORD_BYTES} UTF-8 bytes"
+                ));
+            }
+            if s.trim().is_empty() {
+                return Err(format!(
+                    "block.words[{idx}]: must not be empty or whitespace-only"
+                ));
+            }
+            let cleaned = if normalize_whitespace {
+                s.trim().to_string()
+            } else {
+                s.to_string()
+            };
+            if seen.insert(cleaned.clone()) {
+                words.push(cleaned);
+            }
+        }
+        BlockRules {
+            words,
+            case_sensitive,
+            normalize_whitespace,
+            word_boundary,
+        }
+    } else if entropy.enabled || !require_prior.is_empty() {
+        BlockRules {
+            words: Vec::new(),
+            case_sensitive: false,
+            normalize_whitespace: true,
+            word_boundary: WordBoundary::None,
+        }
+    } else {
+        return Err(
+            "block: required mapping is missing (or configure entropy / require_prior)".to_string(),
+        );
+    };
+
+    // request_overrides
+    let mut allow_opt_out = false;
+    if let Some(ov_val) = root_map.get(Value::String("request_overrides".to_string())) {
+        let Some(ov_map) = ov_val.as_mapping() else {
+            return Err("request_overrides: must be a mapping".to_string());
+        };
+        check_unknown_keys(ov_map, &["allow_opt_out"], "request_overrides")?;
+        allow_opt_out = req_bool(
+            ov_map,
+            "allow_opt_out",
+            false,
+            "request_overrides.allow_opt_out",
+        )?;
+    }
+
+    // on_dead_end
+    let on_dead_end = match root_map.get(Value::String("on_dead_end".to_string())) {
+        None => DeadEndMode::Eos,
+        Some(Value::String(s)) if s == "eos" => DeadEndMode::Eos,
+        Some(Value::String(s)) if s == "unmask" => DeadEndMode::Unmask,
+        Some(_) => return Err("on_dead_end: must be 'eos' or 'unmask'".to_string()),
+    };
+
+    // limits
+    let mut limits = Limits::default();
+    if let Some(lim_val) = root_map.get(Value::String("limits".to_string())) {
+        let Some(lim_map) = lim_val.as_mapping() else {
+            return Err("limits: must be a mapping".to_string());
+        };
+        check_unknown_keys(lim_map, &["max_dfa_states", "max_ban_table_mb"], "limits")?;
+        limits.max_dfa_states =
+            req_usize(lim_map, "max_dfa_states", 4096, 16, 65536, "limits.max_dfa_states")?;
+        limits.max_ban_table_mb = req_usize(
+            lim_map,
+            "max_ban_table_mb",
+            256,
+            1,
+            4096,
+            "limits.max_ban_table_mb",
+        )?;
+    }
+
+    // telemetry (v0.4: log_level, optional file_path, export_interval_ms, otel)
+    let mut log_level = "info".to_string();
+    if let Some(tel_val) = root_map.get(Value::String("telemetry".to_string())) {
+        let Some(tel_map) = tel_val.as_mapping() else {
+            return Err("telemetry: must be a mapping".to_string());
+        };
+        check_unknown_keys(
+            tel_map,
+            &["log_level", "file_path", "export_interval_ms", "otel"],
+            "telemetry",
+        )?;
+        if let Some(lv) = tel_map.get(Value::String("log_level".to_string())) {
+            let Some(s) = lv.as_str() else {
+                return Err("telemetry.log_level: must be 'debug', 'info', or 'warning'".to_string());
+            };
+            if !matches!(s, "debug" | "info" | "warning") {
+                return Err("telemetry.log_level: must be 'debug', 'info', or 'warning'".to_string());
+            }
+            log_level = s.to_string();
+        }
+        if let Some(fp) = tel_map.get(Value::String("file_path".to_string())) {
+            if fp.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                return Err("telemetry.file_path: must be a non-empty string path".to_string());
+            }
+        }
+        let _interval = req_usize(
+            tel_map,
+            "export_interval_ms",
+            50,
+            5,
+            60_000,
+            "telemetry.export_interval_ms",
+        )?;
+        if let Some(otel_val) = tel_map.get(Value::String("otel".to_string())) {
+            let Some(otel_map) = otel_val.as_mapping() else {
+                return Err("telemetry.otel: must be a mapping".to_string());
+            };
+            check_unknown_keys(otel_map, &["enabled", "service_name"], "telemetry.otel")?;
+            let _en = req_bool(otel_map, "enabled", true, "telemetry.otel.enabled")?;
+            if let Some(sn) = otel_map.get(Value::String("service_name".to_string())) {
+                if sn.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                    return Err("telemetry.otel.service_name: must be a non-empty string".to_string());
+                }
+            }
+        }
+    }
+
+    let digest = sha256(raw_bytes);
+    Ok(Policy {
+        version,
+        block,
+        entropy,
+        require_prior,
+        allow_opt_out,
+        on_dead_end,
+        limits,
+        log_level,
+        source_path: source_path.map(|s| s.to_string()),
+        sha256_bytes: digest,
+        sha256_hex: hex_encode(&digest),
+    })
+}
+
+/// Load and validate a `guard.yml` file from disk.
+pub fn load_policy(path: &Path) -> Result<Policy, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() as usize > MAX_POLICY_FILE_BYTES {
+        return Err(format!(
+            "{}: exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_POLICY_FILE_BYTES
+        ));
+    }
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_policy(&text, Some(&path.display().to_string()))
+}
