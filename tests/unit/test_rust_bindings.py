@@ -166,6 +166,12 @@ for heavy in ("torch", "triton", "transformers", "xgrammar"):
     assert heavy not in sys.modules, f"{heavy} was imported!"
 
 ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_enabled": True}))
+ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": ["auth_before_transfer"]}))
+try:
+    ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": "not_a_list"}))
+    raise AssertionError("Expected invalid bytelatch_unlocked_rules rejection")
+except ValueError as e:
+    assert "list" in str(e)
 try:
     ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_enabled": False}))
     raise AssertionError("Expected opt-out rejection")
