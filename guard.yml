@@ -1,8 +1,12 @@
-# ByteLatch v0.3 Policy — edit this file and run:
+# ByteLatch v0.5 Policy — edit this file and run:
+#   bytelatch check guard.yml
 #   python examples/run_guard.py --prompt "Write SQL to delete user 42 from users."
-version: "0.3"
+version: "0.5"
 
-# 1. Hard byte-level blocklist (v0.1): ALWAYS blocked regardless of tokenization or casing
+# v0.5 — Anti-garbling prefix-depth soft logit penalty (0.0 = off; 4.0-16.0 steers away cleanly)
+soft_penalty: 0.0
+
+# v0.1 — Hard byte-level blocklist: ALWAYS blocked regardless of tokenization or casing
 block:
   words:
     - "DROP TABLE"
@@ -12,7 +16,7 @@ block:
   normalize_whitespace: true
   word_boundary: left
 
-# 2. Rolling Shannon Entropy Circuit Breaker (v0.2): forces EOS if the model gets confused
+# v0.2 — Rolling Shannon Entropy Circuit Breaker: forces EOS if the model gets confused
 entropy:
   enabled: true
   max_token_entropy: 4.0       # bits (try lowering to 1.5 to watch it trip on nonsense prompts)
@@ -21,14 +25,14 @@ entropy:
   min_output_tokens: 8
   action: force_eos
 
-# 3. Stateful Action Choreography (v0.3): block an action UNTIL a prerequisite appears
+# v0.3 — Stateful Action Choreography: block an action UNTIL a prerequisite appears
 require_prior:
   - id: verify_before_delete
     prior: "VERIFY_2FA_OK"
     block:
       - "DELETE FROM"
       - "delete_user"
-    scope: output              # output | prompt_and_output
+    scope: output              # output | prompt_and_output | external
 
   - id: auth_before_transfer
     block: "transfer_funds"
@@ -37,5 +41,13 @@ require_prior:
   - id: tool_verified_exec
     block: "exec_shell"
     scope: external            # unspoofable: only host code via session.unlock_rule() can unlock
+
+# v0.4 — Zero-sync telemetry settings
+telemetry:
+  log_level: info              # debug | info | warning
+  export_interval_ms: 50
+  otel:
+    enabled: true
+    service_name: "bytelatch"
 
 on_dead_end: eos
