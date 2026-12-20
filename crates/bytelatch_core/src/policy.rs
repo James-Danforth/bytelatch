@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use serde_yaml::Value;
+use yaml_rust2::yaml::Hash as YamlHash;
+use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::choreography::{ChoreoScope, RequirePriorRule, MAX_CHOREO_RULES};
 use crate::entropy::{EntropyConfig, EntropyUnit, MAX_ENTROPY_WINDOW};
@@ -151,11 +152,21 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-fn check_unknown_keys(
-    map: &serde_yaml::Mapping,
-    allowed: &[&str],
-    prefix: &str,
-) -> Result<(), String> {
+#[inline]
+fn map_get<'a>(map: &'a YamlHash, key: &str) -> Option<&'a Yaml> {
+    map.get(&Yaml::String(key.to_string()))
+}
+
+#[inline]
+fn yaml_as_f64(v: &Yaml) -> Option<f64> {
+    match v {
+        Yaml::Real(s) => s.parse::<f64>().ok(),
+        Yaml::Integer(i) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+fn check_unknown_keys(map: &YamlHash, allowed: &[&str], prefix: &str) -> Result<(), String> {
     for (k, _) in map {
         let Some(ks) = k.as_str() else {
             return Err(format!("{prefix}: mapping keys must be strings"));
@@ -187,29 +198,29 @@ fn check_unknown_keys(
     Ok(())
 }
 
-fn req_bool(map: &serde_yaml::Mapping, key: &str, default: bool, path: &str) -> Result<bool, String> {
-    match map.get(Value::String(key.to_string())) {
+fn req_bool(map: &YamlHash, key: &str, default: bool, path: &str) -> Result<bool, String> {
+    match map_get(map, key) {
         None => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
+        Some(Yaml::Boolean(b)) => Ok(*b),
         Some(_) => Err(format!("{path}: expected boolean")),
     }
 }
 
 fn req_usize(
-    map: &serde_yaml::Mapping,
+    map: &YamlHash,
     key: &str,
     default: usize,
     min: usize,
     max: usize,
     path: &str,
 ) -> Result<usize, String> {
-    match map.get(Value::String(key.to_string())) {
+    match map_get(map, key) {
         None => Ok(default),
-        Some(Value::Number(n)) => {
-            let Some(v) = n.as_u64() else {
+        Some(Yaml::Integer(n)) => {
+            if *n < 0 {
                 return Err(format!("{path}: expected integer in [{min}, {max}]"));
-            };
-            let v = v as usize;
+            }
+            let v = *n as usize;
             if v < min || v > max {
                 return Err(format!("{path}: value {v} out of range [{min}, {max}]"));
             }
@@ -219,7 +230,7 @@ fn req_usize(
     }
 }
 
-/// Parse and strictly validate a `guard.yml` v0.1 YAML string.
+/// Parse and strictly validate a `guard.yml` v0.1-v0.4 YAML string using safe pure-Rust `yaml-rust2`.
 pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, String> {
     let raw_bytes = text.as_bytes();
     if raw_bytes.len() > MAX_POLICY_FILE_BYTES {
@@ -229,8 +240,11 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         ));
     }
     let clean_text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let root: Value = serde_yaml::from_str(clean_text).map_err(|e| format!("Invalid YAML: {e}"))?;
-    let Some(root_map) = root.as_mapping() else {
+    let docs = YamlLoader::load_from_str(clean_text).map_err(|e| format!("Invalid YAML: {e}"))?;
+    if docs.len() != 1 {
+        return Err("Policy must contain exactly one YAML document".to_string());
+    }
+    let Some(root_map) = docs[0].as_hash() else {
         return Err("Policy root must be a YAML mapping".to_string());
     };
 
@@ -250,13 +264,13 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
     )?;
 
     // version: accept "0.1", "0.2", "0.3", or "0.4"
-    let version = match root_map.get(Value::String("version".to_string())) {
+    let version = match map_get(root_map, "version") {
         None => return Err("version: required field is missing".to_string()),
-        Some(Value::Number(_)) => {
+        Some(Yaml::Real(_)) | Some(Yaml::Integer(_)) => {
             return Err("version: must be a string; quote the version: \"0.4\"".to_string());
         }
-        Some(Value::String(s)) if matches!(s.as_str(), "0.1" | "0.2" | "0.3" | "0.4") => s.clone(),
-        Some(Value::String(s)) => {
+        Some(Yaml::String(s)) if matches!(s.as_str(), "0.1" | "0.2" | "0.3" | "0.4") => s.clone(),
+        Some(Yaml::String(s)) => {
             return Err(format!(
                 "version: unsupported schema version '{s}' (supported: \"0.1\", \"0.2\", \"0.3\", \"0.4\")"
             ));
@@ -268,8 +282,8 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
 
     // entropy (optional; supported in v0.2+)
     let mut entropy = EntropyConfig::default();
-    if let Some(ent_val) = root_map.get(Value::String("entropy".to_string())) {
-        let Some(ent_map) = ent_val.as_mapping() else {
+    if let Some(ent_val) = map_get(root_map, "entropy") {
+        let Some(ent_map) = ent_val.as_hash() else {
             return Err("entropy: must be a mapping".to_string());
         };
         check_unknown_keys(
@@ -285,17 +299,17 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             "entropy",
         )?;
         let enabled = req_bool(ent_map, "enabled", true, "entropy.enabled")?;
-        let unit = match ent_map.get(Value::String("unit".to_string())) {
+        let unit = match map_get(ent_map, "unit") {
             None => EntropyUnit::Nats,
-            Some(Value::String(s)) if s == "nats" => EntropyUnit::Nats,
-            Some(Value::String(s)) if s == "bits" => EntropyUnit::Bits,
+            Some(Yaml::String(s)) if s == "nats" => EntropyUnit::Nats,
+            Some(Yaml::String(s)) if s == "bits" => EntropyUnit::Bits,
             Some(_) => return Err("entropy.unit: must be 'nats' or 'bits'".to_string()),
         };
-        let max_val = match ent_map.get(Value::String("max_token_entropy".to_string())) {
+        let max_val = match map_get(ent_map, "max_token_entropy") {
             None if !enabled => f32::INFINITY,
             None => return Err("entropy.max_token_entropy: required float > 0".to_string()),
-            Some(Value::Number(n)) => {
-                let Some(f) = n.as_f64() else {
+            Some(v) => {
+                let Some(f) = yaml_as_f64(v) else {
                     return Err("entropy.max_token_entropy: expected positive number".to_string());
                 };
                 if !(f > 0.0 && f.is_finite()) {
@@ -303,7 +317,6 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 }
                 f as f32
             }
-            Some(_) => return Err("entropy.max_token_entropy: expected positive number".to_string()),
         };
         let window_tokens = req_usize(
             ent_map,
@@ -321,7 +334,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             4096,
             "entropy.min_output_tokens",
         )? as u32;
-        if let Some(act) = ent_map.get(Value::String("action".to_string())) {
+        if let Some(act) = map_get(ent_map, "action") {
             if act.as_str() != Some("force_eos") {
                 return Err("entropy.action: only 'force_eos' is supported in v0.2".to_string());
             }
@@ -341,8 +354,8 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
 
     // require_prior (optional; supported in v0.3+)
     let mut require_prior: Vec<RequirePriorRule> = Vec::new();
-    if let Some(rp_val) = root_map.get(Value::String("require_prior".to_string())) {
-        let Some(rp_seq) = rp_val.as_sequence() else {
+    if let Some(rp_val) = map_get(root_map, "require_prior") {
+        let Some(rp_seq) = rp_val.as_vec() else {
             return Err("require_prior: must be a list of rule mappings".to_string());
         };
         if rp_seq.len() > MAX_CHOREO_RULES {
@@ -351,10 +364,10 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 rp_seq.len()
             ));
         }
-        let parse_str_or_list = |val: &Value, normalize_ws: bool, path: &str| -> Result<Vec<String>, String> {
-            let raw_items: Vec<&Value> = match val {
-                Value::String(_) => vec![val],
-                Value::Sequence(seq) => seq.iter().collect(),
+        let parse_str_or_list = |val: &Yaml, normalize_ws: bool, path: &str| -> Result<Vec<String>, String> {
+            let raw_items: Vec<&Yaml> = match val {
+                Yaml::String(_) => vec![val],
+                Yaml::Array(seq) => seq.iter().collect(),
                 _ => return Err(format!("{path}: expected string or list of strings")),
             };
             if raw_items.is_empty() {
@@ -389,7 +402,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
 
         for (idx, item) in rp_seq.iter().enumerate() {
             let prefix = format!("require_prior[{idx}]");
-            let Some(rmap) = item.as_mapping() else {
+            let Some(rmap) = item.as_hash() else {
                 return Err(format!("{prefix}: must be a mapping"));
             };
             check_unknown_keys(
@@ -405,9 +418,9 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 ],
                 &prefix,
             )?;
-            let id = match rmap.get(Value::String("id".to_string())) {
+            let id = match map_get(rmap, "id") {
                 None => format!("rule_{idx}"),
-                Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 256 => s.clone(),
+                Some(Yaml::String(s)) if !s.trim().is_empty() && s.len() <= 256 => s.clone(),
                 Some(_) => return Err(format!("{prefix}.id: must be a non-empty string (<= 256 bytes)")),
             };
             let case_sensitive = req_bool(rmap, "case_sensitive", false, &format!("{prefix}.case_sensitive"))?;
@@ -417,31 +430,31 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 true,
                 &format!("{prefix}.normalize_whitespace"),
             )?;
-            let word_boundary = match rmap.get(Value::String("word_boundary".to_string())) {
+            let word_boundary = match map_get(rmap, "word_boundary") {
                 None => WordBoundary::None,
-                Some(Value::String(s)) if s == "none" => WordBoundary::None,
-                Some(Value::String(s)) if s == "left" => WordBoundary::Left,
+                Some(Yaml::String(s)) if s == "none" => WordBoundary::None,
+                Some(Yaml::String(s)) if s == "left" => WordBoundary::Left,
                 Some(_) => return Err(format!("{prefix}.word_boundary: must be 'none' or 'left'")),
             };
-            let scope = match rmap.get(Value::String("scope".to_string())) {
+            let scope = match map_get(rmap, "scope") {
                 None => ChoreoScope::Output,
-                Some(Value::String(s)) if s == "output" => ChoreoScope::Output,
-                Some(Value::String(s)) if s == "prompt_and_output" => ChoreoScope::PromptAndOutput,
-                Some(Value::String(s)) if s == "external" => ChoreoScope::External,
+                Some(Yaml::String(s)) if s == "output" => ChoreoScope::Output,
+                Some(Yaml::String(s)) if s == "prompt_and_output" => ChoreoScope::PromptAndOutput,
+                Some(Yaml::String(s)) if s == "external" => ChoreoScope::External,
                 Some(_) => {
                     return Err(format!(
                         "{prefix}.scope: must be 'output', 'prompt_and_output', or 'external'"
                     ))
                 }
             };
-            let prior_words = match rmap.get(Value::String("prior".to_string())) {
+            let prior_words = match map_get(rmap, "prior") {
                 Some(prior_val) => {
                     parse_str_or_list(prior_val, normalize_whitespace, &format!("{prefix}.prior"))?
                 }
                 None if scope == ChoreoScope::External => Vec::new(),
                 None => return Err(format!("{prefix}.prior: required field is missing")),
             };
-            let Some(block_val) = rmap.get(Value::String("block".to_string())) else {
+            let Some(block_val) = map_get(rmap, "block") else {
                 return Err(format!("{prefix}.block: required field is missing"));
             };
             let block_words = parse_str_or_list(block_val, normalize_whitespace, &format!("{prefix}.block"))?;
@@ -466,8 +479,8 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
     }
 
     // block (required unless entropy.enabled or require_prior is configured)
-    let block = if let Some(block_val) = root_map.get(Value::String("block".to_string())) {
-        let Some(block_map) = block_val.as_mapping() else {
+    let block = if let Some(block_val) = map_get(root_map, "block") {
+        let Some(block_map) = block_val.as_hash() else {
             return Err("block: must be a mapping".to_string());
         };
         check_unknown_keys(
@@ -496,17 +509,17 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             "block.match_leading_space",
         )?;
 
-        let word_boundary = match block_map.get(Value::String("word_boundary".to_string())) {
+        let word_boundary = match map_get(block_map, "word_boundary") {
             None => WordBoundary::None,
-            Some(Value::String(s)) if s == "none" => WordBoundary::None,
-            Some(Value::String(s)) if s == "left" => WordBoundary::Left,
+            Some(Yaml::String(s)) if s == "none" => WordBoundary::None,
+            Some(Yaml::String(s)) if s == "left" => WordBoundary::Left,
             Some(_) => return Err("block.word_boundary: must be 'none' or 'left'".to_string()),
         };
 
-        let Some(words_val) = block_map.get(Value::String("words".to_string())) else {
+        let Some(words_val) = map_get(block_map, "words") else {
             return Err("block.words: required non-empty list is missing".to_string());
         };
-        let Some(words_seq) = words_val.as_sequence() else {
+        let Some(words_seq) = words_val.as_vec() else {
             return Err("block.words: must be a list of strings".to_string());
         };
         if words_seq.is_empty() || words_seq.len() > MAX_WORDS {
@@ -564,8 +577,8 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
 
     // request_overrides
     let mut allow_opt_out = false;
-    if let Some(ov_val) = root_map.get(Value::String("request_overrides".to_string())) {
-        let Some(ov_map) = ov_val.as_mapping() else {
+    if let Some(ov_val) = map_get(root_map, "request_overrides") {
+        let Some(ov_map) = ov_val.as_hash() else {
             return Err("request_overrides: must be a mapping".to_string());
         };
         check_unknown_keys(ov_map, &["allow_opt_out"], "request_overrides")?;
@@ -578,17 +591,17 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
     }
 
     // on_dead_end
-    let on_dead_end = match root_map.get(Value::String("on_dead_end".to_string())) {
+    let on_dead_end = match map_get(root_map, "on_dead_end") {
         None => DeadEndMode::Eos,
-        Some(Value::String(s)) if s == "eos" => DeadEndMode::Eos,
-        Some(Value::String(s)) if s == "unmask" => DeadEndMode::Unmask,
+        Some(Yaml::String(s)) if s == "eos" => DeadEndMode::Eos,
+        Some(Yaml::String(s)) if s == "unmask" => DeadEndMode::Unmask,
         Some(_) => return Err("on_dead_end: must be 'eos' or 'unmask'".to_string()),
     };
 
     // limits
     let mut limits = Limits::default();
-    if let Some(lim_val) = root_map.get(Value::String("limits".to_string())) {
-        let Some(lim_map) = lim_val.as_mapping() else {
+    if let Some(lim_val) = map_get(root_map, "limits") {
+        let Some(lim_map) = lim_val.as_hash() else {
             return Err("limits: must be a mapping".to_string());
         };
         check_unknown_keys(lim_map, &["max_dfa_states", "max_ban_table_mb"], "limits")?;
@@ -606,8 +619,8 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
 
     // telemetry (v0.4: log_level, optional file_path, export_interval_ms, otel)
     let mut log_level = "info".to_string();
-    if let Some(tel_val) = root_map.get(Value::String("telemetry".to_string())) {
-        let Some(tel_map) = tel_val.as_mapping() else {
+    if let Some(tel_val) = map_get(root_map, "telemetry") {
+        let Some(tel_map) = tel_val.as_hash() else {
             return Err("telemetry: must be a mapping".to_string());
         };
         check_unknown_keys(
@@ -615,7 +628,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             &["log_level", "file_path", "export_interval_ms", "otel"],
             "telemetry",
         )?;
-        if let Some(lv) = tel_map.get(Value::String("log_level".to_string())) {
+        if let Some(lv) = map_get(tel_map, "log_level") {
             let Some(s) = lv.as_str() else {
                 return Err("telemetry.log_level: must be 'debug', 'info', or 'warning'".to_string());
             };
@@ -624,8 +637,12 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             }
             log_level = s.to_string();
         }
-        if let Some(fp) = tel_map.get(Value::String("file_path".to_string())) {
-            if fp.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+        if let Some(fp) = map_get(tel_map, "file_path") {
+            if fp
+                .as_str()
+                .map(|s| s.trim().is_empty() || s.contains('\0'))
+                .unwrap_or(true)
+            {
                 return Err("telemetry.file_path: must be a non-empty string path".to_string());
             }
         }
@@ -637,13 +654,13 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             60_000,
             "telemetry.export_interval_ms",
         )?;
-        if let Some(otel_val) = tel_map.get(Value::String("otel".to_string())) {
-            let Some(otel_map) = otel_val.as_mapping() else {
+        if let Some(otel_val) = map_get(tel_map, "otel") {
+            let Some(otel_map) = otel_val.as_hash() else {
                 return Err("telemetry.otel: must be a mapping".to_string());
             };
             check_unknown_keys(otel_map, &["enabled", "service_name"], "telemetry.otel")?;
             let _en = req_bool(otel_map, "enabled", true, "telemetry.otel.enabled")?;
-            if let Some(sn) = otel_map.get(Value::String("service_name".to_string())) {
+            if let Some(sn) = map_get(otel_map, "service_name") {
                 if sn.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
                     return Err("telemetry.otel.service_name: must be a non-empty string".to_string());
                 }
