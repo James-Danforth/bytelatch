@@ -96,13 +96,13 @@ jobs:
           CLI_EXT: ${{ runner.os == 'Windows' && '.exe' || '' }}
 
       - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.platform_name }}
           path: dist/final/*.whl
 
       - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cli-${{ matrix.platform_name }}
           path: dist/cli/*
@@ -125,7 +125,7 @@ jobs:
           python -m build --sdist --outdir dist/sdist
 
       - name: Upload sdist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: dist/sdist/*.tar.gz
