@@ -365,6 +365,22 @@ def contains_banned_text(yaml_text: str, text: str | bytes) -> bool:
 
 
 @dataclass
+class DeviceChoreoRule:
+    """GPU-resident view of a single v0.3 `require_prior` rule."""
+
+    id: str
+    scope: int  # 0=output, 1=prompt_and_output, 2=external
+    prior_num_states: int
+    prior_start_text: int
+    prior_delta: torch.Tensor
+    prior_accept: torch.Tensor
+    block_num_states: int
+    block_start_text: int
+    block_delta: torch.Tensor
+    block_ban_bits: torch.Tensor
+
+
+@dataclass
 class DeviceGuard:
     """GPU-resident view of `.lgb` tables for Triton kernels."""
 
@@ -380,6 +396,11 @@ class DeviceGuard:
     tok_bytes: torch.Tensor
     ban_bits: torch.Tensor
     dead_end_count: torch.Tensor
+    entropy_enabled: bool = False
+    max_entropy_nats: float = float("inf")
+    entropy_window: int = 8
+    entropy_min_tokens: int = 16
+    choreo_rules: tuple[DeviceChoreoRule, ...] = ()
 
 
 class RustGuard:
@@ -715,8 +736,9 @@ class RustGuard:
         import torch
 
         mv = memoryview(self._lgb_bytes)
-        off_delta, _off_accept, off_tok_off, off_tok_bytes, off_ban_bits = struct.unpack_from(
-            "<QQQQQ", mv, 48
+        (flags,) = struct.unpack_from("<I", mv, 12)
+        off_delta, _off_accept, off_tok_off, off_tok_bytes, off_ban_bits, total_file_bytes = (
+            struct.unpack_from("<QQQQQQ", mv, 48)
         )
         s, v, w, n = self.num_states, self.vocab_size, self.num_words, self.total_tok_bytes
         delta_np = np.frombuffer(mv, dtype="<i4", count=s * 256, offset=off_delta).reshape(s, 256).copy()
@@ -725,6 +747,58 @@ class RustGuard:
         ban_np = np.frombuffer(mv, dtype="<i4", count=s * w, offset=off_ban_bits).reshape(s, w).copy()
 
         dev = torch.device(device)
+        choreo_list: list[DeviceChoreoRule] = []
+        if (flags & 0x8) != 0:
+            off_choreo = (off_ban_bits + s * w * 4 + 63) & ~63
+            cur = off_choreo
+            magic, num_rules = struct.unpack_from("<II", mv, cur)
+            if magic == 0x31524843 and 0 < num_rules <= 32 and cur < total_file_bytes:
+                cur += 8
+                for _ in range(num_rules):
+                    scope, sp, p_start, sb, b_start, id_len = struct.unpack_from("<IiiiiI", mv, cur)
+                    cur += 24
+                    rule_id = bytes(mv[cur : cur + id_len]).decode("utf-8", errors="replace")
+                    cur = (cur + id_len + 3) & ~3
+
+                    p_delta_np = (
+                        np.frombuffer(mv, dtype="<i4", count=sp * 256, offset=cur)
+                        .reshape(sp, 256)
+                        .copy()
+                    )
+                    cur += sp * 256 * 4
+                    p_accept_np = np.frombuffer(mv, dtype=np.uint8, count=sp, offset=cur).copy()
+                    cur = (cur + sp + 3) & ~3
+
+                    b_delta_np = (
+                        np.frombuffer(mv, dtype="<i4", count=sb * 256, offset=cur)
+                        .reshape(sb, 256)
+                        .copy()
+                    )
+                    cur += sb * 256 * 4
+                    cur = (cur + sb + 3) & ~3  # skip block_accept
+
+                    b_ban_np = (
+                        np.frombuffer(mv, dtype="<i4", count=sb * w, offset=cur)
+                        .reshape(sb, w)
+                        .copy()
+                    )
+                    cur += sb * w * 4
+
+                    choreo_list.append(
+                        DeviceChoreoRule(
+                            id=rule_id,
+                            scope=int(scope),
+                            prior_num_states=int(sp),
+                            prior_start_text=int(p_start),
+                            prior_delta=torch.from_numpy(p_delta_np).to(dev),
+                            prior_accept=torch.from_numpy(p_accept_np).to(dev),
+                            block_num_states=int(sb),
+                            block_start_text=int(b_start),
+                            block_delta=torch.from_numpy(b_delta_np).to(dev),
+                            block_ban_bits=torch.from_numpy(b_ban_np).to(dev),
+                        )
+                    )
+
         return DeviceGuard(
             device=dev,
             num_states=s,
@@ -738,4 +812,9 @@ class RustGuard:
             tok_bytes=torch.from_numpy(tb_np).to(dev),
             ban_bits=torch.from_numpy(ban_np).to(dev),
             dead_end_count=torch.zeros((1,), dtype=torch.int64, device=dev),
+            entropy_enabled=self.entropy_enabled,
+            max_entropy_nats=self.max_entropy_nats,
+            entropy_window=self.entropy_window,
+            entropy_min_tokens=self.entropy_min_tokens,
+            choreo_rules=tuple(choreo_list),
         )

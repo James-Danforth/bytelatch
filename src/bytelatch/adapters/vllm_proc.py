@@ -121,12 +121,52 @@ class ByteLatchProcessor(LogitsProcessor):
         self.staged_slots_gpu: torch.Tensor = torch.empty(m, dtype=torch.int64, device=device)
         self.slot_state: torch.Tensor = torch.full((m,), self.guard.start_text, dtype=torch.int32, device=device)
         self.slot_cursor: torch.Tensor = torch.zeros(m, dtype=torch.int32, device=device)
+
+        # v0.3 require_prior per-slot GPU state (supports remote `scope: external` via extra_args)
+        self._choreo_id_to_bit: dict[str, int] = {
+            r.id: (1 << idx) for idx, r in enumerate(self.guard.choreo_rules)
+        }
+        num_rules = len(self.guard.choreo_rules)
+        self.init_latches_cpu: torch.Tensor | None = None
+        self.init_latches_gpu: torch.Tensor | None = None
+        self.slot_latches: torch.Tensor | None = None
+        self.slot_prior_states: torch.Tensor | None = None
+        self.slot_block_states: torch.Tensor | None = None
+        if num_rules > 0:
+            self.init_latches_cpu = torch.zeros(m, dtype=torch.int32, pin_memory=pin)
+            self.init_latches_gpu = torch.zeros(m, dtype=torch.int32, device=device)
+            self.slot_latches = torch.zeros(m, dtype=torch.int32, device=device)
+            self.slot_prior_states = torch.zeros((num_rules, m), dtype=torch.int32, device=device)
+            self.slot_block_states = torch.zeros((num_rules, m), dtype=torch.int32, device=device)
+            for idx, rule in enumerate(self.guard.choreo_rules):
+                self.slot_prior_states[idx].fill_(rule.prior_start_text)
+                self.slot_block_states[idx].fill_(rule.block_start_text)
+
+        # v0.2 rolling Shannon entropy per-slot GPU ring buffers
+        self.entropy_ring: torch.Tensor | None = None
+        self.entropy_head: torch.Tensor | None = None
+        self.entropy_count: torch.Tensor | None = None
+        self.entropy_total_seen: torch.Tensor | None = None
+        self.last_entropy: torch.Tensor | None = None
+        self.entropy_trip_count: torch.Tensor | None = None
+        if self.guard.entropy_enabled:
+            self.entropy_ring = torch.zeros(
+                (m, self.guard.entropy_window), dtype=torch.float32, device=device
+            )
+            self.entropy_head = torch.zeros(m, dtype=torch.int32, device=device)
+            self.entropy_count = torch.zeros(m, dtype=torch.int32, device=device)
+            self.entropy_total_seen = torch.zeros(m, dtype=torch.int32, device=device)
+            self.last_entropy = torch.zeros(m, dtype=torch.float32, device=device)
+            self.entropy_trip_count = torch.zeros((1,), dtype=torch.int64, device=device)
+
         self._active = True
 
         logger.info(
-            "ByteLatch active (Rust core): policy=%s dfa_states=%d vocab=%d",
+            "ByteLatch active (Rust core): policy=%s dfa_states=%d choreo_rules=%d entropy=%s vocab=%d",
             policy_env,
             self.guard.num_states,
+            num_rules,
+            self.guard.entropy_enabled,
             self.guard.vocab_size,
         )
 
@@ -135,8 +175,9 @@ class ByteLatchProcessor(LogitsProcessor):
         extra = getattr(sampling_params, "extra_args", None)
         if not extra:
             return
+        allowed = {"bytelatch_enabled", "bytelatch_unlocked_rules"}
         for key in extra:
-            if key.startswith("bytelatch_") and key != "bytelatch_enabled":
+            if key.startswith("bytelatch_") and key not in allowed:
                 raise ValueError(f"Unknown ByteLatch extra_args key: {key!r}")
         if "bytelatch_enabled" in extra:
             val = extra["bytelatch_enabled"]
@@ -150,6 +191,14 @@ class ByteLatchProcessor(LogitsProcessor):
                     raise ValueError(
                         "ByteLatch opt-out (bytelatch_enabled=false) is disabled by server policy"
                     )
+        if "bytelatch_unlocked_rules" in extra:
+            rules = extra["bytelatch_unlocked_rules"]
+            if not isinstance(rules, list) or len(rules) > 32 or not all(
+                isinstance(r, str) and r.strip() for r in rules
+            ):
+                raise ValueError(
+                    "extra_args['bytelatch_unlocked_rules'] must be a list of up to 32 non-empty rule ID strings"
+                )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         if not self._active:
@@ -164,6 +213,13 @@ class ByteLatchProcessor(LogitsProcessor):
                 self._opt_out_warned = True
         self.enabled_np[req_idx] = enabled
         self.enabled_cpu[req_idx] = enabled
+        if self.init_latches_cpu is not None:
+            latch_mask = 0
+            for rid in extra.get("bytelatch_unlocked_rules", ()):
+                bit = self._choreo_id_to_bit.get(rid)
+                if bit is not None:
+                    latch_mask |= bit
+            self.init_latches_cpu[req_idx] = latch_mask
         self.dirty_np[req_idx] = True
         return enabled
 
@@ -182,6 +238,26 @@ class ByteLatchProcessor(LogitsProcessor):
             idx_gpu.copy_(self.staged_slots_cpu[:k], non_blocking=True)
             self.slot_state.index_fill_(0, idx_gpu, self.guard.start_text)
             self.slot_cursor.index_fill_(0, idx_gpu, 0)
+            if (
+                self.slot_latches is not None
+                and self.init_latches_cpu is not None
+                and self.init_latches_gpu is not None
+                and self.slot_prior_states is not None
+                and self.slot_block_states is not None
+            ):
+                self.init_latches_gpu.copy_(self.init_latches_cpu, non_blocking=True)
+                self.slot_latches.index_copy_(0, idx_gpu, self.init_latches_gpu.index_select(0, idx_gpu))
+                for r_idx, rule in enumerate(self.guard.choreo_rules):
+                    self.slot_prior_states[r_idx].index_fill_(0, idx_gpu, rule.prior_start_text)
+                    self.slot_block_states[r_idx].index_fill_(0, idx_gpu, rule.block_start_text)
+            if (
+                self.entropy_head is not None
+                and self.entropy_count is not None
+                and self.entropy_total_seen is not None
+            ):
+                self.entropy_head.index_fill_(0, idx_gpu, 0)
+                self.entropy_count.index_fill_(0, idx_gpu, 0)
+                self.entropy_total_seen.index_fill_(0, idx_gpu, 0)
         self.dirty_np.fill(False)
 
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
@@ -194,6 +270,29 @@ class ByteLatchProcessor(LogitsProcessor):
 
         from bytelatch.runtime import triton_kernels
 
+        # 1. Advance v0.3 require_prior rules BEFORE slot_cursor is updated by advance_committed.
+        if (
+            self.guard.choreo_rules
+            and self.slot_latches is not None
+            and self.slot_prior_states is not None
+            and self.slot_block_states is not None
+        ):
+            for r_idx in range(len(self.guard.choreo_rules)):
+                triton_kernels.advance_choreo_rule(
+                    self.guard,
+                    r_idx,
+                    self.slot_prior_states[r_idx],
+                    self.slot_block_states[r_idx],
+                    self.slot_latches,
+                    self.slot_cursor,
+                    self.enabled_gpu,
+                    ctx.idx_mapping,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.prompt_len.gpu,
+                    self.req_states.total_len.gpu,
+                )
+
+        # 2. Advance v0.1 base DFA & apply base ban bitmask.
         triton_kernels.advance_committed(
             self.guard,
             self.slot_state,
@@ -215,4 +314,51 @@ class ByteLatchProcessor(LogitsProcessor):
         )
         if self._row_states_buf is None or self._row_states_buf.shape[0] < row_states.shape[0]:
             self._row_states_buf = row_states
-        return triton_kernels.apply_ban_mask(logits, row_states, self.guard)
+        triton_kernels.apply_ban_mask(logits, row_states, self.guard)
+
+        # 3. Apply v0.3 conditional require_prior masks for all currently-locked rules.
+        if (
+            self.guard.choreo_rules
+            and self.slot_latches is not None
+            and self.slot_block_states is not None
+        ):
+            row_latches = self.slot_latches.index_select(0, ctx.expanded_idx_mapping)
+            for r_idx, rule in enumerate(self.guard.choreo_rules):
+                row_b_states = self.slot_block_states[r_idx].index_select(
+                    0, ctx.expanded_idx_mapping
+                )
+                triton_kernels.apply_choreo_rule_mask(
+                    logits,
+                    row_b_states,
+                    row_latches,
+                    r_idx,
+                    rule.block_ban_bits,
+                    self.guard.vocab_size,
+                    rule.block_num_states,
+                )
+
+        # 4. Evaluate v0.2 rolling Shannon entropy circuit breaker on GPU.
+        if (
+            self.guard.entropy_enabled
+            and self.entropy_ring is not None
+            and self.entropy_head is not None
+            and self.entropy_count is not None
+            and self.entropy_total_seen is not None
+            and self.last_entropy is not None
+            and self.entropy_trip_count is not None
+        ):
+            triton_kernels.apply_entropy_circuit_breaker(
+                logits,
+                ctx.expanded_idx_mapping,
+                ctx.expanded_local_pos,
+                self.enabled_gpu,
+                self.entropy_ring,
+                self.entropy_head,
+                self.entropy_count,
+                self.entropy_total_seen,
+                self.last_entropy,
+                self.entropy_trip_count,
+                self.guard,
+            )
+
+        return logits

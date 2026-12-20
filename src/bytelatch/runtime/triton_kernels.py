@@ -531,6 +531,181 @@ if HAS_TRITON:
         logit_ptrs = logits_ptr + row * logits_row_stride + t_offs
         tl.store(logit_ptrs, float("-inf"), mask=t_valid & is_banned)
 
+    @triton.jit  # type: ignore[untyped-decorator]
+    def _advance_choreo_rule_kernel(
+        slot_prior_state_ptr,
+        slot_block_state_ptr,
+        slot_latches_ptr,
+        slot_cursor_ptr,
+        enabled_ptr,
+        idx_mapping_ptr,
+        all_token_ids_ptr,
+        all_token_ids_stride,
+        prompt_len_ptr,
+        total_len_ptr,
+        tok_offsets_ptr,
+        tok_bytes_ptr,
+        prior_delta_ptr,
+        prior_accept_ptr,
+        block_delta_ptr,
+        rule_bit_mask,
+        rule_scope,
+        vocab_size,
+        max_num_reqs,
+    ):
+        """Zero-sync GPU advance for a single v0.3 `require_prior` rule across active slots."""
+        req_batch_idx = tl.program_id(0)
+        slot = tl.load(idx_mapping_ptr + req_batch_idx).to(tl.int64)
+        if slot < 0 or slot >= max_num_reqs:
+            return
+        if not tl.load(enabled_ptr + slot):
+            return
+
+        latch = tl.load(slot_latches_ptr + slot)
+        if (latch & rule_bit_mask) != 0:
+            return
+
+        p_len = tl.load(prompt_len_ptr + slot).to(tl.int64)
+        t_len = tl.load(total_len_ptr + slot).to(tl.int64)
+        stride64 = tl.full((), all_token_ids_stride, dtype=tl.int64)
+        if p_len < 0 or t_len < p_len or t_len > stride64:
+            return
+
+        out_len = (t_len - p_len).to(tl.int32)
+        cursor = tl.load(slot_cursor_ptr + slot)
+        row_start = all_token_ids_ptr + slot * stride64
+        qp = tl.load(slot_prior_state_ptr + slot)
+        qb = tl.load(slot_block_state_ptr + slot)
+        unlocked = False
+
+        # Scan prompt tokens once (when cursor == 0) for scope == 1 (prompt_and_output).
+        if rule_scope == 1 and cursor == 0:
+            for k in range(0, p_len.to(tl.int32)):
+                if not unlocked:
+                    tid = tl.load(row_start + k).to(tl.int32)
+                    if tid >= 0 and tid < vocab_size:
+                        b_start = tl.load(tok_offsets_ptr + tid)
+                        b_end = tl.load(tok_offsets_ptr + tid + 1)
+                        for b_idx in range(b_start, b_end):
+                            if not unlocked:
+                                byte_val = tl.load(tok_bytes_ptr + b_idx).to(tl.int32)
+                                qp = tl.load(prior_delta_ptr + qp.to(tl.int64) * 256 + byte_val)
+                                if tl.load(prior_accept_ptr + qp) != 0:
+                                    unlocked = True
+
+        # Scan newly committed output tokens [cursor..out_len).
+        out_base = row_start + p_len
+        if out_len > cursor:
+            for k in range(cursor, out_len):
+                if not unlocked:
+                    tid = tl.load(out_base + k).to(tl.int32)
+                    if tid >= 0 and tid < vocab_size:
+                        b_start = tl.load(tok_offsets_ptr + tid)
+                        b_end = tl.load(tok_offsets_ptr + tid + 1)
+                        if rule_scope != 2:
+                            for b_idx in range(b_start, b_end):
+                                if not unlocked:
+                                    byte_val = tl.load(tok_bytes_ptr + b_idx).to(tl.int32)
+                                    qp = tl.load(prior_delta_ptr + qp.to(tl.int64) * 256 + byte_val)
+                                    if tl.load(prior_accept_ptr + qp) != 0:
+                                        unlocked = True
+                        if not unlocked:
+                            for b_idx in range(b_start, b_end):
+                                byte_val = tl.load(tok_bytes_ptr + b_idx).to(tl.int32)
+                                qb = tl.load(block_delta_ptr + qb.to(tl.int64) * 256 + byte_val)
+
+        if unlocked:
+            tl.store(slot_latches_ptr + slot, latch | rule_bit_mask)
+        tl.store(slot_prior_state_ptr + slot, qp)
+        tl.store(slot_block_state_ptr + slot, qb)
+
+
+def advance_choreo_rule(
+    guard: DeviceGuard,
+    rule_idx: int,
+    slot_prior_state: torch.Tensor,
+    slot_block_state: torch.Tensor,
+    slot_latches: torch.Tensor,
+    slot_cursor: torch.Tensor,
+    enabled_gpu: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    all_token_ids: torch.Tensor,
+    prompt_len: torch.Tensor,
+    total_len: torch.Tensor,
+) -> None:
+    """Advance a single v0.3 `require_prior` rule across active requests on GPU."""
+    _require_triton()
+    num_reqs = int(idx_mapping.shape[0])
+    if num_reqs == 0:
+        return
+    rule = guard.choreo_rules[rule_idx]
+    _advance_choreo_rule_kernel[(num_reqs,)](
+        slot_prior_state,
+        slot_block_state,
+        slot_latches,
+        slot_cursor,
+        enabled_gpu,
+        idx_mapping,
+        all_token_ids,
+        all_token_ids.stride(0),
+        prompt_len,
+        total_len,
+        guard.tok_offsets,
+        guard.tok_bytes,
+        rule.prior_delta,
+        rule.prior_accept,
+        rule.block_delta,
+        1 << int(rule_idx),
+        int(rule.scope),
+        guard.vocab_size,
+        int(slot_latches.shape[0]),
+        num_warps=1,
+    )
+
+
+def apply_entropy_circuit_breaker(
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    enabled_gpu: torch.Tensor,
+    entropy_ring: torch.Tensor,
+    entropy_head: torch.Tensor,
+    entropy_count: torch.Tensor,
+    entropy_total_seen: torch.Tensor,
+    last_entropy: torch.Tensor,
+    trip_count: torch.Tensor,
+    guard: DeviceGuard,
+) -> torch.Tensor:
+    """Evaluate v0.2 rolling Shannon entropy breaker on GPU (zero host syncs)."""
+    _require_triton()
+    num_rows = int(logits.shape[0])
+    if num_rows == 0 or not guard.entropy_enabled:
+        return logits
+    v = min(int(logits.shape[1]), guard.vocab_size)
+    _entropy_circuit_breaker_kernel[(num_rows,)](
+        logits,
+        logits.stride(0),
+        expanded_idx_mapping,
+        expanded_local_pos,
+        enabled_gpu,
+        entropy_ring,
+        entropy_ring.stride(0),
+        entropy_head,
+        entropy_count,
+        entropy_total_seen,
+        last_entropy,
+        trip_count,
+        v,
+        int(enabled_gpu.shape[0]),
+        guard.eos_token_id,
+        float(guard.max_entropy_nats),
+        int(guard.entropy_window),
+        int(guard.entropy_min_tokens),
+        BLOCK_SIZE=2048,
+        num_warps=4,
+    )
+    return logits
+
 
 def apply_choreo_rule_mask(
     logits: torch.Tensor,
