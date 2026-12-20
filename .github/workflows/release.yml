@@ -34,11 +34,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             platform_name: linux-x86_64
             lib_file: libbytelatch_core.so
             cli_file: bytelatch
-            wheel_plat: manylinux_2_28_x86_64
+            wheel_plat: manylinux_2_35_x86_64
+          - os: ubuntu-22.04-arm
+            platform_name: linux-aarch64
+            lib_file: libbytelatch_core.so
+            cli_file: bytelatch
+            wheel_plat: manylinux_2_35_aarch64
           - os: macos-latest
             platform_name: macos-arm64
             lib_file: libbytelatch_core.dylib
@@ -86,6 +91,8 @@ jobs:
         run: |
           python -m pip install dist/final/*.whl
           python -c "import bytelatch; from bytelatch._rust import get_lib; assert get_lib().lg_rust_version() == 1; print('Wheel OK:', bytelatch.__version__)"
+          bytelatch --version
+          bytelatch check guard.yml
 
       - name: Package standalone CLI binary
         shell: bash

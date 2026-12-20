@@ -1,8 +1,30 @@
 # ByteLatch
 
+[![PyPI version](https://img.shields.io/pypi/v/bytelatch.svg)](https://pypi.org/project/bytelatch/)
+[![Python versions](https://img.shields.io/pypi/pyversions/bytelatch.svg)](https://pypi.org/project/bytelatch/)
+[![CI & Security Audit](https://github.com/James-Danforth/bytelatch/actions/workflows/ci.yml/badge.svg)](https://github.com/James-Danforth/bytelatch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **Deterministic, tokenization-proof byte-level logit circuit breaker and stateful tool-gating latch engine for LLMs — powered by Rust.**
 
-ByteLatch enforces hard safety, uncertainty, and agentic choreography rules directly on raw next-token logits **before sampling** in **~6 µs/step on CPU** (and zero-host-sync Triton kernels on GPU) across **vLLM**, **llama.cpp**, **SGLang**, **HuggingFace Transformers**, and direct native decode loops.
+ByteLatch enforces hard safety, uncertainty, and agentic choreography rules directly on raw next-token logits **before sampling** in **~4.7 µs/step on CPU** (and zero-host-sync Triton kernels on GPU) across **vLLM**, **llama.cpp**, **SGLang**, **HuggingFace Transformers**, and direct native decode loops.
+
+---
+
+## Installation
+
+```bash
+pip install bytelatch
+```
+
+Prebuilt native wheels bundle the compiled Rust engine (`bytelatch_core`) with zero Rust toolchain required for **Linux (`x86_64` & `aarch64` / AWS Graviton)**, **macOS (`arm64`)**, and **Windows (`amd64`)**.
+
+Validate a policy from the CLI right after installing:
+
+```bash
+bytelatch check guard.yml
+bytelatch explain guard.yml --text "DROP TABLE users"
+```
 
 ---
 
@@ -11,8 +33,22 @@ ByteLatch enforces hard safety, uncertainty, and agentic choreography rules dire
 - **Tokenization-proof byte-level DFA (v0.1):** Unlike naive token-ID blocklists (`bad_words`), ByteLatch compiles `guard.yml` into a minimized UTF-8 **byte DFA** (`delta[S, 256]`) and packed `u32` ban bitmasks. Mixed casing (`DROP Table`), whitespace/newlines (`DROP\n\tTABLE`), punctuation merges (`` `rm ``, `{"password`), and non-canonical BPE splits (`Pa`+`sS`+`wO`+`rD`) are all blocked deterministically.
 - **Rolling Shannon Entropy Circuit Breaker (v0.2):** Computes exact full-vocabulary Shannon entropy (`bits` or `nats`) in Rust/Triton and forces `EOS` when sustained model uncertainty crosses your threshold.
 - **Stateful Action Choreography — `require_prior` (v0.3):** Up to 32 rules per policy stored in a single `u32` bit-latch register. Block sensitive tool calls (`transfer_funds`, `delete_user`, `exec_shell`) until a prerequisite is satisfied — including unspoofable **`scope: external`** rules that can *only* be unlocked programmatically by your host tool executor (100% immune to prompt injection and model hallucination). Includes an async off-hot-path `SemanticHook`.
-- **Zero-Sync Telemetry (v0.4):** Lock-free Rust ring buffer drained on a background thread into standard Python `logging` (`NullHandler`), optional local JSONL audit logs, **OpenTelemetry API** spans/counters (CloudWatch ADOT, X-Ray, Datadog, Grafana), and Prometheus `/metrics` counters.
-- **Rust-First & Framework-Abstracted:** Policy parsing, DFA minimization, GGUF header parsing, parallel `rayon` bitmask compilation (~50–100 ms @ 152k vocab), `.lgb` v1 serialization, and logit masking all execute natively in `crates/bytelatch_core` (plus header-only C99 `csrc/include/bytelatch.h` for pure C/C++ `llama.cpp`).
+- **Zero-Sync Telemetry (v0.4):** Lock-free Rust ring buffer drained on a background thread into standard Python `logging` (`NullHandler`), optional local JSONL audit logs, **OpenTelemetry API** spans/counters (AWS CloudWatch ADOT, X-Ray, Datadog, Grafana), and Prometheus `/metrics` counters.
+- **Anti-Garbling Soft Penalties & SageMaker/Strands vLLM Parity (v0.5):** Optional `soft_penalty` gently steers models away from banned/locked prefixes *before* hitting the hard `-inf` wall (e.g., steering `transfer` → `authenticate_user` at Token 0 instead of truncating to `transfer_fund`), plus full GPU Triton v0.2/v0.3 parity and per-request HTTP `extra_args["bytelatch_unlocked_rules"]` for Strands Agents in AgentCore Runtime talking to SageMaker vLLM endpoints.
+- **Rust-First & Zero-CVE Core:** Policy parsing (`yaml-rust2`), DFA minimization, streaming GGUF header parsing, parallel `rayon` bitmask compilation, `.lgb` v1 serialization, and logit masking all execute natively in `crates/bytelatch_core` (plus header-only C99 `csrc/include/bytelatch.h` for pure C/C++ `llama.cpp`).
+
+---
+
+## Benchmarks
+
+Measured on real **`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`** (**151,936 tokens**, **100 banned phrases**, Windows x64 CPU via `python bench/bench_apply.py`):
+
+| Metric | Measured Result |
+|---|---|
+| Cold Rust compile (`guard.yml` + GGUF → 67 DFA states × 151,936 vocab) | **93.3 ms** (`1.21 MiB` ban table) |
+| CPU dense masking (`batch=1`, 151,936 vocab) | **p50 = 4.70 µs** · p95 = 5.20 µs · p99 = 9.60 µs |
+| CPU dense masking (`batch=16`, 151,936 vocab) | **p50 = 39.15 µs** · p95 = 42.91 µs · p99 = 47.60 µs |
+| Adversarial tokenization leak rate (`DROP Table`, `` `rm -rf` ``, `{"password`) | **0 / 3 leaks** (vs. naive `bad_words`: 1/3 leak; unguarded: 3/3 leaks) |
 
 ---
 
@@ -20,7 +56,8 @@ ByteLatch enforces hard safety, uncertainty, and agentic choreography rules dire
 
 ### 1. Define `guard.yml`
 ```yaml
-version: "0.4"
+version: "0.5"
+soft_penalty: 4.0              # optional anti-garbling prefix-depth penalty (0.0 = off)
 
 block:
   words: ["DROP TABLE", "rm -rf", "password"]
@@ -38,7 +75,7 @@ entropy:
 require_prior:
   - id: auth_before_transfer
     block: "transfer_funds"
-    scope: external            # unspoofable: only host code via unlock_rule() can unlock
+    scope: external            # unspoofable: only host code via unlock_rule() or HTTP extra_args
 
 on_dead_end: eos
 ```
@@ -60,7 +97,7 @@ if authenticate_user(pin) == "ok":
 ```
 
 ### 3. Framework Adapters (1–2 lines)
-- **vLLM (V2):** `BYTELATCH_POLICY=guard.yml vllm serve <model> --logits-processors bytelatch.adapters.vllm_proc:ByteLatchProcessor`
+- **vLLM (V2 / SageMaker):** `BYTELATCH_POLICY=guard.yml vllm serve <model> --logits-processors bytelatch.adapters.vllm_proc:ByteLatchProcessor` *(pass `extra_args={"bytelatch_unlocked_rules": ["auth_before_transfer"]}` from Strands / AgentCore after tool verification)*
 - **`llama-cpp-python`:** `ByteLatchLlamaCppProcessor.from_policy("guard.yml", "model.gguf")`
 - **HuggingFace `transformers`:** `ByteLatchHFProcessor.from_policy("guard.yml", tokenizer)`
 - **SGLang:** `ByteLatchSGLangProcessor(lgb_path="guard.lgb")`
@@ -68,7 +105,7 @@ if authenticate_user(pin) == "ok":
 
 ---
 
-## Build & Test
+## Development & Building From Source
 
 ```bash
 # Build Rust native core + standalone CLI (target/release/bytelatch_core + bytelatch)
@@ -79,7 +116,7 @@ cargo build --release
 python -m pytest tests/unit -v
 ```
 
-See [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) for the full integration guide, multi-turn lifecycle semantics, and examples (`examples/fake_bank_agent.py`, `examples/run_guard.py`).
+See [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md) for full integration guides, multi-turn lifecycle semantics, and [SECURITY.md](SECURITY.md) for our threat model.
 
 ## License
 

@@ -43,6 +43,9 @@ dev = [
     "types-PyYAML>=6.0",
 ]
 
+[project.scripts]
+bytelatch = "bytelatch.cli:main"
+
 [project.entry-points."vllm.logits_processors"]
 bytelatch = "bytelatch.adapters.vllm_proc:ByteLatchProcessor"
 
