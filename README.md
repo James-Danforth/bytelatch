@@ -34,6 +34,7 @@ bytelatch explain guard.yml --text "DROP TABLE users"
 - **Rolling Shannon Entropy Circuit Breaker (v0.2):** Computes exact full-vocabulary Shannon entropy (`bits` or `nats`) in Rust/Triton and forces `EOS` when sustained model uncertainty crosses your threshold.
 - **Stateful Action Choreography — `require_prior` (v0.3):** Up to 32 rules per policy stored in a single `u32` bit-latch register. Block sensitive tool calls (`transfer_funds`, `delete_user`, `exec_shell`) until a prerequisite is satisfied — including unspoofable **`scope: external`** rules that can *only* be unlocked programmatically by your host tool executor (100% immune to prompt injection and model hallucination). Includes an async off-hot-path `SemanticHook`.
 - **Zero-Sync Telemetry (v0.4):** Lock-free Rust ring buffer drained on a background thread into standard Python `logging` (`NullHandler`), optional local JSONL audit logs, **OpenTelemetry API** spans/counters (AWS CloudWatch ADOT, X-Ray, Datadog, Grafana), and Prometheus `/metrics` counters.
+- **Anti-Garbling Soft Penalties & SageMaker/Strands vLLM Parity (v0.5):** Optional `soft_penalty` gently steers models away from banned/locked prefixes *before* hitting the hard `-inf` wall (e.g., steering `transfer` → `authenticate_user` at Token 0 instead of truncating to `transfer_fund`), plus full GPU Triton v0.2/v0.3 parity and per-request HTTP `extra_args["bytelatch_unlocked_rules"]` for Strands Agents in AgentCore Runtime talking to SageMaker vLLM endpoints.
 - **Rust-First & Zero-CVE Core:** Policy parsing (`yaml-rust2`), DFA minimization, streaming GGUF header parsing, parallel `rayon` bitmask compilation, `.lgb` v1 serialization, and logit masking all execute natively in `crates/bytelatch_core` (plus header-only C99 `csrc/include/bytelatch.h` for pure C/C++ `llama.cpp`).
 
 ---
@@ -55,7 +56,8 @@ Measured on real **`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`** (**151,936 tokens**, **
 
 ### 1. Define `guard.yml`
 ```yaml
-version: "0.4"
+version: "0.5"
+soft_penalty: 4.0              # optional anti-garbling prefix-depth penalty (0.0 = off)
 
 block:
   words: ["DROP TABLE", "rm -rf", "password"]
@@ -73,7 +75,7 @@ entropy:
 require_prior:
   - id: auth_before_transfer
     block: "transfer_funds"
-    scope: external            # unspoofable: only host code via unlock_rule() can unlock
+    scope: external            # unspoofable: only host code via unlock_rule() or HTTP extra_args
 
 on_dead_end: eos
 ```
@@ -95,7 +97,7 @@ if authenticate_user(pin) == "ok":
 ```
 
 ### 3. Framework Adapters (1–2 lines)
-- **vLLM (V2):** `BYTELATCH_POLICY=guard.yml vllm serve <model> --logits-processors bytelatch.adapters.vllm_proc:ByteLatchProcessor`
+- **vLLM (V2 / SageMaker):** `BYTELATCH_POLICY=guard.yml vllm serve <model> --logits-processors bytelatch.adapters.vllm_proc:ByteLatchProcessor` *(pass `extra_args={"bytelatch_unlocked_rules": ["auth_before_transfer"]}` from Strands / AgentCore after tool verification)*
 - **`llama-cpp-python`:** `ByteLatchLlamaCppProcessor.from_policy("guard.yml", "model.gguf")`
 - **HuggingFace `transformers`:** `ByteLatchHFProcessor.from_policy("guard.yml", tokenizer)`
 - **SGLang:** `ByteLatchSGLangProcessor(lgb_path="guard.lgb")`
