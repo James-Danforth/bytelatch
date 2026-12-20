@@ -39,7 +39,7 @@ jobs:
             lib_file: libbytelatch_core.so
             cli_file: bytelatch
             wheel_plat: manylinux_2_28_x86_64
-          - os: macos-14
+          - os: macos-latest
             platform_name: macos-arm64
             lib_file: libbytelatch_core.dylib
             cli_file: bytelatch
