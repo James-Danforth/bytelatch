@@ -10,7 +10,7 @@ use std::io::{BufReader, Read};
 use std::path::Path;
 
 use crate::choreography::compile_choreo_rules;
-use crate::compiler::compile_ban_bits;
+use crate::compiler::{compile_ban_bits, compile_prefix_penalties, compute_state_depths};
 use crate::dfa::{compile_dfa, normalize_policy};
 use crate::lgb::OwnedGuard;
 use crate::policy::{sha256, Policy};
@@ -408,7 +408,29 @@ pub fn compile_guard_rust(policy: &Policy, vocab: &VocabBytes) -> Result<OwnedGu
         &vocab.tok_bytes,
         v,
         policy.limits.max_dfa_states,
+        policy.soft_penalty,
     )?;
+
+    let prefix_penalties = if policy.soft_penalty > 0.0 {
+        let depths = compute_state_depths(
+            &dfa.delta,
+            &dfa.accept,
+            dfa.num_states,
+            dfa.start_text,
+            dfa.start_mid,
+        );
+        compile_prefix_penalties(
+            &dfa.delta,
+            &dfa.accept,
+            &depths,
+            &vocab.tok_offsets,
+            &vocab.tok_bytes,
+            dfa.num_states,
+            v,
+        )
+    } else {
+        Vec::new()
+    };
 
     let mut vocab_hash_in = Vec::with_capacity(vocab.tok_offsets.len() * 4 + vocab.tok_bytes.len());
     for &o in &vocab.tok_offsets {
@@ -433,6 +455,7 @@ pub fn compile_guard_rust(policy: &Policy, vocab: &VocabBytes) -> Result<OwnedGu
         on_dead_end: policy.on_dead_end,
         allow_opt_out: policy.allow_opt_out,
         entropy: policy.entropy,
+        soft_penalty: policy.soft_penalty,
         choreo_rules,
         policy_sha256_16: pol16,
         vocab_sha256_16: voc16,
@@ -441,5 +464,6 @@ pub fn compile_guard_rust(policy: &Policy, vocab: &VocabBytes) -> Result<OwnedGu
         tok_offsets: vocab.tok_offsets.clone(),
         tok_bytes: vocab.tok_bytes.clone(),
         ban_bits,
+        prefix_penalties,
     })
 }

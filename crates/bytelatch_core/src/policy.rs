@@ -50,6 +50,7 @@ pub struct Policy {
     pub block: BlockRules,
     pub entropy: EntropyConfig,
     pub require_prior: Vec<RequirePriorRule>,
+    pub soft_penalty: f32,
     pub allow_opt_out: bool,
     pub on_dead_end: DeadEndMode,
     pub limits: Limits,
@@ -255,6 +256,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             "block",
             "entropy",
             "require_prior",
+            "soft_penalty",
             "request_overrides",
             "on_dead_end",
             "limits",
@@ -263,20 +265,36 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         "",
     )?;
 
-    // version: accept "0.1", "0.2", "0.3", or "0.4"
+    // version: accept "0.1" through "0.5"
     let version = match map_get(root_map, "version") {
         None => return Err("version: required field is missing".to_string()),
         Some(Yaml::Real(_)) | Some(Yaml::Integer(_)) => {
-            return Err("version: must be a string; quote the version: \"0.4\"".to_string());
+            return Err("version: must be a string; quote the version: \"0.5\"".to_string());
         }
-        Some(Yaml::String(s)) if matches!(s.as_str(), "0.1" | "0.2" | "0.3" | "0.4") => s.clone(),
+        Some(Yaml::String(s)) if matches!(s.as_str(), "0.1" | "0.2" | "0.3" | "0.4" | "0.5") => {
+            s.clone()
+        }
         Some(Yaml::String(s)) => {
             return Err(format!(
-                "version: unsupported schema version '{s}' (supported: \"0.1\", \"0.2\", \"0.3\", \"0.4\")"
+                "version: unsupported schema version '{s}' (supported: \"0.1\"..\"0.5\")"
             ));
         }
         Some(_) => {
-            return Err("version: must be string \"0.1\", \"0.2\", \"0.3\", or \"0.4\"".to_string())
+            return Err("version: must be a quoted string (e.g. \"0.5\")".to_string())
+        }
+    };
+
+    // soft_penalty (optional v0.5 anti-garbling prefix-depth penalty >= 0.0)
+    let soft_penalty = match map_get(root_map, "soft_penalty") {
+        None => 0.0f32,
+        Some(v) => {
+            let Some(f) = yaml_as_f64(v) else {
+                return Err("soft_penalty: expected non-negative number".to_string());
+            };
+            if !(f >= 0.0 && f.is_finite()) {
+                return Err("soft_penalty: must be finite and >= 0.0".to_string());
+            }
+            f as f32
         }
     };
 
@@ -674,6 +692,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         block,
         entropy,
         require_prior,
+        soft_penalty,
         allow_opt_out,
         on_dead_end,
         limits,

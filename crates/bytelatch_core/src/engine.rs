@@ -134,6 +134,37 @@ pub fn apply_dense_with_telemetry_f32(
         );
     }
 
+    // v0.5 anti-garbling prefix-depth soft logit penalties (sparse: only touches prefix stems)
+    if guard.soft_penalty > 0.0 {
+        let alpha = guard.soft_penalty;
+        if let Some(row_pen) = guard.prefix_penalties.get(q as usize) {
+            for &(tid, ratio) in row_pen {
+                let idx = tid as usize;
+                if idx < v && logits[idx] > f32::NEG_INFINITY {
+                    logits[idx] -= alpha * ratio;
+                }
+            }
+        }
+        if let Some(cst) = choreo {
+            for (r, rule) in guard.choreo_rules.iter().enumerate() {
+                if ((cst.latches >> r) & 1) != 0 {
+                    continue; // unlocked!
+                }
+                let qb = cst.block_states[r];
+                if qb >= 0 {
+                    if let Some(row_pen) = rule.block_prefix_penalties.get(qb as usize) {
+                        for &(tid, ratio) in row_pen {
+                            let idx = tid as usize;
+                            if idx < v && logits[idx] > f32::NEG_INFINITY {
+                                logits[idx] -= alpha * ratio;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Record top-1 intervention only if a masked token strictly beat all remaining finite logits.
     if tel_active && !saved.is_empty() {
         if let Some(t) = telemetry {

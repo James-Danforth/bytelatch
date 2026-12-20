@@ -4,6 +4,7 @@
 use crate::choreography::{
     deserialize_choreo_section, serialize_choreo_section, CompiledChoreoRule,
 };
+use crate::compiler::{compile_prefix_penalties, compute_state_depths};
 use crate::entropy::{EntropyConfig, EntropyUnit, MAX_ENTROPY_WINDOW};
 
 pub const LG_HEADER_BYTES: usize = 128;
@@ -12,6 +13,7 @@ pub const LG_FLAG_DEAD_END_UNMASK: u32 = 0x1;
 pub const LG_FLAG_ALLOW_OPT_OUT: u32 = 0x2;
 pub const LG_FLAG_HAS_ENTROPY: u32 = 0x4;
 pub const LG_FLAG_HAS_CHOREO: u32 = 0x8;
+pub const LG_FLAG_HAS_SOFT_PENALTY: u32 = 0x10;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,6 +66,7 @@ pub struct OwnedGuard {
     pub on_dead_end: DeadEndMode,
     pub allow_opt_out: bool,
     pub entropy: EntropyConfig,
+    pub soft_penalty: f32,
     pub choreo_rules: Vec<CompiledChoreoRule>,
     pub policy_sha256_16: [u8; 16],
     pub vocab_sha256_16: [u8; 16],
@@ -72,6 +75,7 @@ pub struct OwnedGuard {
     pub tok_offsets: Vec<i32>,
     pub tok_bytes: Vec<u8>,
     pub ban_bits: Vec<u32>,
+    pub prefix_penalties: Vec<Vec<(u32, f32)>>,
 }
 
 impl OwnedGuard {
@@ -82,8 +86,9 @@ impl OwnedGuard {
         let w = self.num_words as usize;
         let n = self.total_tok_bytes as usize;
 
-        let off_delta = if self.entropy.enabled {
-            align64(LG_HEADER_BYTES + 16) // 192
+        let has_ext_hdr = self.entropy.enabled || self.soft_penalty > 0.0;
+        let off_delta = if has_ext_hdr {
+            align64(LG_HEADER_BYTES + 20) // 192
         } else {
             LG_HEADER_BYTES // 128
         };
@@ -119,6 +124,10 @@ impl OwnedGuard {
             buf[132..136].copy_from_slice(&(self.entropy.unit as u32).to_le_bytes());
             buf[136..140].copy_from_slice(&self.entropy.window_tokens.to_le_bytes());
             buf[140..144].copy_from_slice(&self.entropy.min_output_tokens.to_le_bytes());
+        }
+        if self.soft_penalty > 0.0 {
+            flags |= LG_FLAG_HAS_SOFT_PENALTY;
+            buf[144..148].copy_from_slice(&self.soft_penalty.to_le_bytes());
         }
         if !choreo_bytes.is_empty() {
             flags |= LG_FLAG_HAS_CHOREO;
@@ -191,7 +200,8 @@ impl OwnedGuard {
             & !(LG_FLAG_DEAD_END_UNMASK
                 | LG_FLAG_ALLOW_OPT_OUT
                 | LG_FLAG_HAS_ENTROPY
-                | LG_FLAG_HAS_CHOREO))
+                | LG_FLAG_HAS_CHOREO
+                | LG_FLAG_HAS_SOFT_PENALTY))
             != 0
         {
             return Err(LgStatus::ErrCorruptBounds);
@@ -232,8 +242,9 @@ impl OwnedGuard {
         let total_file_bytes = u64::from_le_bytes(buf[88..96].try_into().unwrap()) as usize;
 
         let has_entropy = (flags & LG_FLAG_HAS_ENTROPY) != 0;
-        let expected_off_delta = if has_entropy {
-            align64(LG_HEADER_BYTES + 16)
+        let has_soft_penalty = (flags & LG_FLAG_HAS_SOFT_PENALTY) != 0;
+        let expected_off_delta = if has_entropy || has_soft_penalty {
+            align64(LG_HEADER_BYTES + 20)
         } else {
             LG_HEADER_BYTES
         };
@@ -269,6 +280,15 @@ impl OwnedGuard {
             }
         } else {
             EntropyConfig::default()
+        };
+        let soft_penalty = if has_soft_penalty {
+            let sp = f32::from_le_bytes(buf[144..148].try_into().unwrap());
+            if !(sp >= 0.0 && sp.is_finite()) {
+                return Err(LgStatus::ErrCorruptBounds);
+            }
+            sp
+        } else {
+            0.0f32
         };
 
         let s = num_states as usize;
@@ -307,7 +327,7 @@ impl OwnedGuard {
             ban_bits.push(u32::from_le_bytes(chunk.try_into().unwrap()));
         }
 
-        let choreo_rules = if (flags & LG_FLAG_HAS_CHOREO) != 0 {
+        let mut choreo_rules = if (flags & LG_FLAG_HAS_CHOREO) != 0 {
             let off_choreo = align64(off_ban_bits + sz_ban);
             if off_choreo >= total_file_bytes {
                 return Err(LgStatus::ErrCorruptBounds);
@@ -319,6 +339,37 @@ impl OwnedGuard {
                 verify_tables,
             )
             .map_err(|_| LgStatus::ErrCorruptBounds)?
+        } else {
+            Vec::new()
+        };
+
+        let prefix_penalties = if soft_penalty > 0.0 {
+            let depths = compute_state_depths(
+                &delta,
+                &accept,
+                s,
+                start_text as usize,
+                start_mid as usize,
+            );
+            for rule in &mut choreo_rules {
+                let r_depths = compute_state_depths(
+                    &rule.block_delta,
+                    &rule.block_accept,
+                    rule.block_num_states as usize,
+                    rule.block_start_text as usize,
+                    rule.block_start_text as usize,
+                );
+                rule.block_prefix_penalties = compile_prefix_penalties(
+                    &rule.block_delta,
+                    &rule.block_accept,
+                    &r_depths,
+                    &tok_offsets,
+                    &tok_bytes,
+                    rule.block_num_states as usize,
+                    v,
+                );
+            }
+            compile_prefix_penalties(&delta, &accept, &depths, &tok_offsets, &tok_bytes, s, v)
         } else {
             Vec::new()
         };
@@ -369,6 +420,7 @@ impl OwnedGuard {
             },
             allow_opt_out: (flags & LG_FLAG_ALLOW_OPT_OUT) != 0,
             entropy,
+            soft_penalty,
             choreo_rules,
             policy_sha256_16,
             vocab_sha256_16,
@@ -377,6 +429,7 @@ impl OwnedGuard {
             tok_offsets,
             tok_bytes,
             ban_bits,
+            prefix_penalties,
         })
     }
 }
