@@ -9,7 +9,7 @@
 //! with independent minimal byte-DFAs per rule so there is zero Cartesian state
 //! blowup. Once bit `r` latches to `1`, rule `r` is skipped in O(1).
 
-use crate::compiler::compile_ban_bits;
+use crate::compiler::{compile_ban_bits, compile_prefix_penalties, compute_state_depths};
 use crate::dfa::{compile_dfa, normalize_policy};
 use crate::policy::BlockRules;
 
@@ -50,6 +50,7 @@ pub struct CompiledChoreoRule {
     pub block_delta: Vec<i32>,  // [block_num_states * 256]
     pub block_accept: Vec<u8>,  // [block_num_states]
     pub block_ban_bits: Vec<u32>, // [block_num_states * num_words]
+    pub block_prefix_penalties: Vec<Vec<(u32, f32)>>,
 }
 
 /// Per-stream `#[repr(C)]` state for up to 32 `require_prior` rules.
@@ -142,6 +143,7 @@ pub fn compile_choreo_rules(
     tok_bytes: &[u8],
     vocab_size: usize,
     max_dfa_states: usize,
+    soft_penalty: f32,
 ) -> Result<Vec<CompiledChoreoRule>, String> {
     if rules.len() > MAX_CHOREO_RULES {
         return Err(format!(
@@ -172,6 +174,27 @@ pub fn compile_choreo_rules(
         )
         .map_err(|e| format!("require_prior[{}].block: {e}", rule.id))?;
 
+        let block_prefix_penalties = if soft_penalty > 0.0 {
+            let depths = compute_state_depths(
+                &block_dfa.delta,
+                &block_dfa.accept,
+                block_dfa.num_states,
+                block_dfa.start_text,
+                block_dfa.start_mid,
+            );
+            compile_prefix_penalties(
+                &block_dfa.delta,
+                &block_dfa.accept,
+                &depths,
+                tok_offsets,
+                tok_bytes,
+                block_dfa.num_states,
+                vocab_size,
+            )
+        } else {
+            Vec::new()
+        };
+
         compiled.push(CompiledChoreoRule {
             id: rule.id.clone(),
             scope: rule.scope,
@@ -184,6 +207,7 @@ pub fn compile_choreo_rules(
             block_delta: block_dfa.delta,
             block_accept: block_dfa.accept,
             block_ban_bits,
+            block_prefix_penalties,
         });
     }
     Ok(compiled)
@@ -532,6 +556,7 @@ pub fn deserialize_choreo_section(
             block_delta,
             block_accept,
             block_ban_bits,
+            block_prefix_penalties: Vec::new(),
         });
     }
 

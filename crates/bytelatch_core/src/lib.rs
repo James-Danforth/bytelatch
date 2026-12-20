@@ -87,6 +87,7 @@ mod tests {
             on_dead_end: mode,
             allow_opt_out: false,
             entropy: EntropyConfig::default(),
+            soft_penalty: 0.0,
             choreo_rules: Vec::new(),
             policy_sha256_16: [0x11; 16],
             vocab_sha256_16: [0x22; 16],
@@ -95,6 +96,7 @@ mod tests {
             tok_offsets,
             tok_bytes,
             ban_bits,
+            prefix_penalties: Vec::new(),
         }
     }
 
@@ -404,5 +406,49 @@ telemetry:
 "#;
         let pol = parse_policy(yml, None).unwrap();
         assert_eq!(pol.version, "0.4");
+    }
+
+    #[test]
+    fn test_v05_prefix_depth_soft_penalty() {
+        let yml = r#"
+version: "0.5"
+soft_penalty: 4.0
+block:
+  words: ["abcd"]
+"#;
+        let pol = parse_policy(yml, None).unwrap();
+        assert!((pol.soft_penalty - 4.0).abs() < 1e-6);
+
+        let pieces: [&[u8]; 6] = [b"", b"a", b"ab", b"abc", b"abcd", b"xyz"];
+        let mut tok_offsets = vec![0i32];
+        let mut tok_bytes = Vec::new();
+        for p in pieces {
+            tok_bytes.extend_from_slice(p);
+            tok_offsets.push(tok_bytes.len() as i32);
+        }
+        let vocab = VocabBytes {
+            vocab_size: pieces.len(),
+            eos_token_id: 0,
+            special_count: 1,
+            tok_offsets,
+            tok_bytes,
+        };
+        let guard = compile_guard_rust(&pol, &vocab).unwrap();
+        let lgb = guard.to_lgb_bytes();
+        let reloaded = OwnedGuard::from_lgb_bytes(&lgb, true).unwrap();
+        assert!((reloaded.soft_penalty - 4.0).abs() < 1e-6);
+
+        let mut st = LgStream::new(&reloaded);
+        let mut logits = [10.0f32; 6];
+        apply_dense_f32(&reloaded, &mut st, &mut logits);
+        // "abcd" (4) -> hard -inf
+        assert!(logits[4].is_infinite() && logits[4].is_sign_negative());
+        // "xyz" (5) -> untouched (10.0)
+        assert_eq!(logits[5], 10.0);
+        // 1-byte prefix "a" (1) -> untouched (avoids single-letter false positives)
+        assert_eq!(logits[1], 10.0);
+        // Multi-byte prefixes "ab" (2/4 -> 8.0) and "abc" (3/4 -> 7.0) -> smoothly decreasing!
+        assert!((logits[2] - 8.0).abs() < 1e-4, "got {}", logits[2]);
+        assert!((logits[3] - 7.0).abs() < 1e-4, "got {}", logits[3]);
     }
 }

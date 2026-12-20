@@ -175,6 +175,7 @@ pub unsafe extern "C" fn lg_rust_guard_new(
         },
         allow_opt_out,
         entropy: EntropyConfig::default(),
+        soft_penalty: 0.0,
         choreo_rules: Vec::new(),
         policy_sha256_16: [0u8; 16],
         vocab_sha256_16: [0u8; 16],
@@ -187,6 +188,7 @@ pub unsafe extern "C" fn lg_rust_guard_new(
             slice::from_raw_parts(tok_bytes, n).to_vec()
         },
         ban_bits: slice::from_raw_parts(ban_bits, s * w).to_vec(),
+        prefix_penalties: Vec::new(),
     };
     Box::into_raw(Box::new(LgGuardHandle {
         inner: guard,
@@ -599,6 +601,7 @@ pub struct LgGuardInfo {
     pub entropy_window: u32,
     pub entropy_min_tokens: u32,
     pub num_choreo_rules: u32,
+    pub soft_penalty: f32,
 }
 
 #[no_mangle]
@@ -626,6 +629,7 @@ pub unsafe extern "C" fn lg_rust_guard_info(
         entropy_window: g.entropy.window_tokens,
         entropy_min_tokens: g.entropy.min_output_tokens,
         num_choreo_rules: g.choreo_rules.len() as u32,
+        soft_penalty: g.soft_penalty,
     };
     LgStatus::Ok as i32
 }

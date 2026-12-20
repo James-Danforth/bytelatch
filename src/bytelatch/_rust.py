@@ -55,6 +55,7 @@ class _LgGuardInfo(ctypes.Structure):
         ("entropy_window", ctypes.c_uint32),
         ("entropy_min_tokens", ctypes.c_uint32),
         ("num_choreo_rules", ctypes.c_uint32),
+        ("soft_penalty", ctypes.c_float),
     ]
 
 
@@ -436,6 +437,7 @@ class RustGuard:
         self.entropy_window: int = int(info.entropy_window)
         self.entropy_min_tokens: int = int(info.entropy_min_tokens)
         self.num_choreo_rules: int = int(info.num_choreo_rules)
+        self.soft_penalty: float = float(info.soft_penalty)
         self.choreo_rule_ids: tuple[str, ...] = tuple(
             self._read_choreo_rule_id(i) for i in range(self.num_choreo_rules)
         )

@@ -421,3 +421,43 @@ def test_v04_zero_sync_telemetry_logging_and_prometheus(tmp_path: Path) -> None:
     finally:
         sess.close()
         lg_logger.removeHandler(cap_handler)
+
+
+def test_v05_prefix_depth_soft_penalty_and_choreo(tmp_path: Path) -> None:
+    offsets, raw, v_sz, by_b = _make_bpe_csr()
+    yml = (
+        'version: "0.5"\n'
+        "soft_penalty: 4.0\n"
+        "block:\n"
+        '  words: ["DROP TABLE"]\n'
+        "require_prior:\n"
+        "  - id: auth_pw\n"
+        '    block: "password"\n'
+        "    scope: external\n"
+    )
+    guard = RustGuard.from_yaml_and_vocab(yml, offsets, raw, vocab_size=v_sz, eos_token_id=0)
+    assert abs(guard.soft_penalty - 4.0) < 1e-5
+
+    # .lgb round-trip preserves soft_penalty and recomputes sparse prefix penalties
+    reloaded = RustGuard.from_lgb_file(guard.save_lgb(tmp_path / "v05.lgb"))
+    assert abs(reloaded.soft_penalty - 4.0) < 1e-5
+
+    sess = GuardSession(reloaded, num_streams=1)
+    logits = np.full((v_sz,), 10.0, dtype=np.float32)
+    sess.apply(logits)
+    # Full banned tokens -> hard -inf
+    assert np.isneginf(logits[by_b[b"DROP TABLE"]])
+    assert np.isneginf(logits[by_b[b"password"]])
+    # Prefix stems "DROP" (4/10) and "pass" (4/8) -> smoothly penalized!
+    assert logits[by_b[b"DROP"]] < 10.0
+    assert logits[by_b[b"pass"]] < 10.0
+    # Benign token "safe" -> untouched!
+    assert logits[by_b[b"safe"]] == 10.0
+
+    # Once `auth_pw` unlocks, soft penalty on "pass" disappears too!
+    sess.unlock_rule("auth_pw")
+    logits2 = np.full((v_sz,), 10.0, dtype=np.float32)
+    sess.apply(logits2)
+    assert logits2[by_b[b"pass"]] == 10.0
+    assert logits2[by_b[b"password"]] == 10.0
+    assert logits2[by_b[b"DROP"]] < 10.0  # base block still penalized

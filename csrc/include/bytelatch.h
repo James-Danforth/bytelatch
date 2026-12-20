@@ -48,6 +48,7 @@ extern "C" {
 #define LG_FLAG_ALLOW_OPT_OUT 0x2u
 #define LG_FLAG_HAS_ENTROPY 0x4u
 #define LG_FLAG_HAS_CHOREO 0x8u
+#define LG_FLAG_HAS_SOFT_PENALTY 0x10u
 
 typedef enum {
     LG_OK = 0,
@@ -224,7 +225,7 @@ LG_API lg_status_t lg_guard_init_from_memory(
     }
 
     flags = lg_read_u32_le(base + 12);
-    if ((flags & ~(LG_FLAG_DEAD_END_UNMASK | LG_FLAG_ALLOW_OPT_OUT | LG_FLAG_HAS_ENTROPY | LG_FLAG_HAS_CHOREO)) != 0u) {
+    if ((flags & ~(LG_FLAG_DEAD_END_UNMASK | LG_FLAG_ALLOW_OPT_OUT | LG_FLAG_HAS_ENTROPY | LG_FLAG_HAS_CHOREO | LG_FLAG_HAS_SOFT_PENALTY)) != 0u) {
         return LG_ERR_CORRUPT_BOUNDS;
     }
 
@@ -263,7 +264,7 @@ LG_API lg_status_t lg_guard_init_from_memory(
     if ((off_delta & 63u) != 0u || (off_accept & 63u) != 0u ||
         (off_tok_off & 63u) != 0u || (off_tok_bytes & 63u) != 0u ||
         (off_ban_bits & 63u) != 0u ||
-        off_delta != ((flags & LG_FLAG_HAS_ENTROPY) ? 192u : 128u)) {
+        off_delta != ((flags & (LG_FLAG_HAS_ENTROPY | LG_FLAG_HAS_SOFT_PENALTY)) ? 192u : 128u)) {
         return LG_ERR_CORRUPT_BOUNDS;
     }
 
