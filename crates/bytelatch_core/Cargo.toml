@@ -1,6 +1,6 @@
 [package]
 name = "bytelatch_core"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Sub-microsecond Rust byte-DFA compiler, GGUF reader, and in-place LLM logit circuit breaker"
 license = "MIT"

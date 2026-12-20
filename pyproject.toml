@@ -4,11 +4,24 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bytelatch"
-version = "0.5.0"
+version = "0.5.1"
 description = "Deterministic byte-level logit circuit breaker & stateful tool-gating latch engine for LLMs (Rust core, vLLM, llama.cpp, SGLang, Transformers)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security",
+]
 dependencies = [
     "numpy>=1.26",
 ]
