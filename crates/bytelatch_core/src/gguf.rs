@@ -68,7 +68,15 @@ fn scalar_size(vtype: u32) -> Option<usize> {
     }
 }
 
-fn skip_gguf_value(r: &mut BufReader<File>, vtype: u32) -> Result<(), String> {
+const MAX_GGUF_KV_COUNT: u64 = 1_000_000;
+const MAX_GGUF_VOCAB_SIZE: usize = 2_097_152;
+const MAX_GGUF_ARRAY_SKIP: u64 = 10_000_000;
+const MAX_GGUF_SKIP_DEPTH: usize = 16;
+
+fn skip_gguf_value(r: &mut BufReader<File>, vtype: u32, depth: usize) -> Result<(), String> {
+    if depth > MAX_GGUF_SKIP_DEPTH {
+        return Err("GGUF metadata nesting depth exceeded limit".to_string());
+    }
     if let Some(sz) = scalar_size(vtype) {
         r.seek_relative(sz as i64)
             .map_err(|e| format!("GGUF seek error: {e}"))?;
@@ -78,6 +86,9 @@ fn skip_gguf_value(r: &mut BufReader<File>, vtype: u32) -> Result<(), String> {
         8 => {
             // STRING: seek_relative stays inside BufReader's 256 KB buffer with zero OS syscalls!
             let len = read_u64(r)?;
+            if len > i64::MAX as u64 {
+                return Err(format!("GGUF string skip overflow: {len}"));
+            }
             r.seek_relative(len as i64)
                 .map_err(|e| format!("GGUF string skip error: {e}"))?;
             Ok(())
@@ -86,13 +97,19 @@ fn skip_gguf_value(r: &mut BufReader<File>, vtype: u32) -> Result<(), String> {
             // ARRAY
             let elem_type = read_u32(r)?;
             let count = read_u64(r)?;
+            if count > MAX_GGUF_ARRAY_SKIP {
+                return Err(format!("GGUF array count exceeds limit: {count}"));
+            }
             if let Some(sz) = scalar_size(elem_type) {
                 let total = count.checked_mul(sz as u64).ok_or("GGUF array overflow")?;
+                if total > i64::MAX as u64 {
+                    return Err(format!("GGUF array skip overflow: {total}"));
+                }
                 r.seek_relative(total as i64)
                     .map_err(|e| format!("GGUF array skip error: {e}"))?;
             } else {
                 for _ in 0..count {
-                    skip_gguf_value(r, elem_type)?;
+                    skip_gguf_value(r, elem_type, depth + 1)?;
                 }
             }
             Ok(())
@@ -207,6 +224,12 @@ pub fn extract_vocab_from_gguf(
     }
     let _tensor_count = read_u64(&mut r)?;
     let kv_count = read_u64(&mut r)?;
+    if kv_count > MAX_GGUF_KV_COUNT {
+        return Err(format!(
+            "{}: GGUF kv_count {kv_count} exceeds safety limit {MAX_GGUF_KV_COUNT}",
+            path.display()
+        ));
+    }
 
     let mut tok_model = String::from("llama");
     let mut raw_tokens: Option<Vec<Vec<u8>>> = None;
@@ -227,11 +250,17 @@ pub fn extract_vocab_from_gguf(
                 4 => eos_id = read_u32(&mut r)? as i32,
                 5 => eos_id = read_i32(&mut r)?,
                 10 => eos_id = read_u64(&mut r)? as i32,
-                _ => skip_gguf_value(&mut r, vtype)?,
+                _ => skip_gguf_value(&mut r, vtype, 0)?,
             },
             "tokenizer.ggml.tokens" if vtype == 9 => {
                 let elem_type = read_u32(&mut r)?;
-                let count = read_u64(&mut r)? as usize;
+                let count_u64 = read_u64(&mut r)?;
+                if count_u64 > MAX_GGUF_VOCAB_SIZE as u64 {
+                    return Err(format!(
+                        "GGUF tokenizer.ggml.tokens count {count_u64} exceeds limit {MAX_GGUF_VOCAB_SIZE}"
+                    ));
+                }
+                let count = count_u64 as usize;
                 if elem_type != 8 {
                     return Err("GGUF tokenizer.ggml.tokens is not a string array".to_string());
                 }
@@ -243,7 +272,13 @@ pub fn extract_vocab_from_gguf(
             }
             "tokenizer.ggml.token_type" if vtype == 9 => {
                 let elem_type = read_u32(&mut r)?;
-                let count = read_u64(&mut r)? as usize;
+                let count_u64 = read_u64(&mut r)?;
+                if count_u64 > MAX_GGUF_VOCAB_SIZE as u64 {
+                    return Err(format!(
+                        "GGUF tokenizer.ggml.token_type count {count_u64} exceeds limit {MAX_GGUF_VOCAB_SIZE}"
+                    ));
+                }
+                let count = count_u64 as usize;
                 let mut types = Vec::with_capacity(count);
                 match elem_type {
                     5 => {
@@ -263,7 +298,7 @@ pub fn extract_vocab_from_gguf(
                     }
                     _ => {
                         for _ in 0..count {
-                            skip_gguf_value(&mut r, elem_type)?;
+                            skip_gguf_value(&mut r, elem_type, 0)?;
                         }
                     }
                 }
@@ -271,7 +306,7 @@ pub fn extract_vocab_from_gguf(
                     token_types = Some(types);
                 }
             }
-            _ => skip_gguf_value(&mut r, vtype)?,
+            _ => skip_gguf_value(&mut r, vtype, 0)?,
         }
     }
 

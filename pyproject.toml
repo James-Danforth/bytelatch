@@ -48,6 +48,7 @@ bytelatch = "bytelatch.adapters.vllm_proc:ByteLatchProcessor"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/bytelatch"]
+artifacts = ["src/bytelatch/*.so", "src/bytelatch/*.dylib", "src/bytelatch/*.dll"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

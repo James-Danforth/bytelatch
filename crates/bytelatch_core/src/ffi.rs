@@ -61,7 +61,13 @@ pub unsafe extern "C" fn lg_rust_compile_ban_bits(
         return LgStatus::ErrNull as i32;
     }
     let num_words = (vocab_size + 31) / 32;
-    let delta_s = slice::from_raw_parts(delta, num_states * 256);
+    let Some(delta_len) = num_states.checked_mul(256) else {
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let Some(ban_len) = num_states.checked_mul(num_words) else {
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let delta_s = slice::from_raw_parts(delta, delta_len);
     let accept_s = slice::from_raw_parts(accept, num_states);
     let tok_off_s = slice::from_raw_parts(tok_offsets, vocab_size + 1);
     let tok_bytes_s = if total_tok_bytes == 0 {
@@ -69,7 +75,7 @@ pub unsafe extern "C" fn lg_rust_compile_ban_bits(
     } else {
         slice::from_raw_parts(tok_bytes, total_tok_bytes)
     };
-    let out_s = slice::from_raw_parts_mut(out_ban_bits, num_states * num_words);
+    let out_s = slice::from_raw_parts_mut(out_ban_bits, ban_len);
 
     match compile_ban_bits(
         delta_s,
@@ -279,7 +285,9 @@ pub unsafe extern "C" fn lg_rust_apply_dense_batch_f32(
         return;
     }
     let states_s = slice::from_raw_parts(row_states, num_rows);
-    let total_elems = num_rows * row_stride;
+    let Some(total_elems) = num_rows.checked_mul(row_stride) else {
+        return;
+    };
     let logits_s = slice::from_raw_parts_mut(logits, total_elems);
     let added = apply_dense_batch_f32(
         &(*handle).inner,
