@@ -10,15 +10,21 @@ use std::slice;
 
 use crate::choreography::{accept_choreo_token, ChoreoState};
 use crate::compiler::compile_ban_bits;
+use crate::conditionals::{accept_conditional_token, ConditionalState};
 use crate::dfa::{compile_dfa, normalize_policy};
 use crate::engine::{
     accept_token, accept_tokens, apply_dense_batch_f32, apply_dense_with_telemetry_f32,
-    apply_sparse_f32, LgStream,
+    apply_full_f32, apply_sparse_f32, LgApplyOutcome, LgStream,
 };
-use crate::entropy::{apply_entropy_breaker_f32, shannon_entropy_nats, EntropyConfig, EntropyState};
+use crate::entropy::{
+    apply_entropy_breaker_f32, apply_entropy_breaker_mode_f32, shannon_entropy_nats,
+    EntropyConfig, EntropyState,
+};
 use crate::gguf::{compile_guard_rust, extract_vocab_from_gguf, VocabBytes};
 use crate::lgb::{crc32_ieee, DeadEndMode, LgStatus, OwnedGuard};
+use crate::packs::ALL_PACKS;
 use crate::policy::parse_policy;
+use crate::recovery::{GuardMode, RecoveryAction};
 use crate::telemetry::{LgEventKind, LgTelemetryCounters, LgTelemetryEvent, TelemetryRing};
 
 /// Opaque handle to an `OwnedGuard` + lock-free `TelemetryRing` on the Rust heap.
@@ -174,9 +180,13 @@ pub unsafe extern "C" fn lg_rust_guard_new(
             DeadEndMode::Eos
         },
         allow_opt_out,
+        mode: GuardMode::Enforce,
+        block_action: RecoveryAction::Mask,
         entropy: EntropyConfig::default(),
+        entropy_action: RecoveryAction::ForceEos,
         soft_penalty: 0.0,
         choreo_rules: Vec::new(),
+        conditional_rules: Vec::new(),
         policy_sha256_16: [0u8; 16],
         vocab_sha256_16: [0u8; 16],
         delta: slice::from_raw_parts(delta, s * 256).to_vec(),
@@ -602,6 +612,10 @@ pub struct LgGuardInfo {
     pub entropy_min_tokens: u32,
     pub num_choreo_rules: u32,
     pub soft_penalty: f32,
+    pub log_only: bool,
+    pub num_conditional_rules: u32,
+    pub block_recovery_action: u32,
+    pub entropy_recovery_action: u32,
 }
 
 #[no_mangle]
@@ -630,6 +644,10 @@ pub unsafe extern "C" fn lg_rust_guard_info(
         entropy_min_tokens: g.entropy.min_output_tokens,
         num_choreo_rules: g.choreo_rules.len() as u32,
         soft_penalty: g.soft_penalty,
+        log_only: g.mode == GuardMode::LogOnly,
+        num_conditional_rules: g.conditional_rules.len() as u32,
+        block_recovery_action: g.block_action as u32,
+        entropy_recovery_action: g.entropy_action as u32,
     };
     LgStatus::Ok as i32
 }
@@ -939,4 +957,245 @@ pub unsafe extern "C" fn lg_rust_telemetry_reset(handle: *const LgGuardHandle) {
     if !handle.is_null() {
         (*handle).telemetry.reset();
     }
+}
+
+/// Reset a `ConditionalState` for `handle`.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_cond_reset(
+    handle: *const LgGuardHandle,
+    cond_state: *mut ConditionalState,
+) {
+    if !handle.is_null() && !cond_state.is_null() {
+        (*cond_state).reset_for_rules(&(*handle).inner.conditional_rules);
+    }
+}
+
+/// Advance `ConditionalState` across a single committed token.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_cond_accept_token(
+    handle: *const LgGuardHandle,
+    cond_state: *mut ConditionalState,
+    token_id: i32,
+) {
+    if handle.is_null() || cond_state.is_null() {
+        return;
+    }
+    let g = &(*handle).inner;
+    accept_conditional_token(
+        &g.conditional_rules,
+        &g.tok_offsets,
+        &g.tok_bytes,
+        g.vocab_size,
+        &mut *cond_state,
+        token_id,
+    );
+}
+
+/// Advance `ConditionalState` across a slice of committed tokens.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_cond_accept_tokens(
+    handle: *const LgGuardHandle,
+    cond_state: *mut ConditionalState,
+    token_ids: *const i32,
+    count: usize,
+) {
+    if handle.is_null() || cond_state.is_null() || token_ids.is_null() || count == 0 {
+        return;
+    }
+    let g = &(*handle).inner;
+    let ids = slice::from_raw_parts(token_ids, count);
+    let cst = &mut *cond_state;
+    for &tid in ids {
+        accept_conditional_token(
+            &g.conditional_rules,
+            &g.tok_offsets,
+            &g.tok_bytes,
+            g.vocab_size,
+            cst,
+            tid,
+        );
+    }
+}
+
+/// Return UTF-8 rule `id` for `conditionals[rule_idx]`.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_cond_rule_id(
+    handle: *const LgGuardHandle,
+    rule_idx: usize,
+    out_buf: *mut LgByteBuf,
+) -> i32 {
+    if handle.is_null() || out_buf.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    let rules = &(*handle).inner.conditional_rules;
+    if rule_idx >= rules.len() {
+        return LgStatus::ErrCorruptBounds as i32;
+    }
+    let mut bytes = rules[rule_idx].id.as_bytes().to_vec();
+    let res = LgByteBuf {
+        ptr: bytes.as_mut_ptr(),
+        len: bytes.len(),
+        cap: bytes.capacity(),
+    };
+    std::mem::forget(bytes);
+    *out_buf = res;
+    LgStatus::Ok as i32
+}
+
+/// Full v0.6 dense `f32` apply supporting log-only mode, recovery actions, choreo, and conditionals.
+/// `log_only_override`: -1 = use policy mode, 0 = force enforce, 1 = force log_only.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_apply_full_f32(
+    handle: *const LgGuardHandle,
+    state: i32,
+    choreo_state: *const ChoreoState,
+    cond_state: *mut ConditionalState,
+    stream_idx: u32,
+    log_only_override: i32,
+    logits: *mut f32,
+    vocab_size: usize,
+    dead_end_count_inout: *mut u64,
+    out_outcome: *mut LgApplyOutcome,
+) {
+    if handle.is_null() || logits.is_null() || vocab_size == 0 {
+        return;
+    }
+    let mut st = LgStream {
+        state,
+        dead_end_count: if dead_end_count_inout.is_null() {
+            0
+        } else {
+            *dead_end_count_inout
+        },
+    };
+    let logits_s = slice::from_raw_parts_mut(logits, vocab_size);
+    let choreo_opt = if choreo_state.is_null() {
+        None
+    } else {
+        Some(&*choreo_state)
+    };
+    let cond_opt = if cond_state.is_null() {
+        None
+    } else {
+        Some(&mut *cond_state)
+    };
+    let lo_ov = match log_only_override {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let outcome = apply_full_f32(
+        &(*handle).inner,
+        &mut st,
+        choreo_opt,
+        cond_opt,
+        Some(&(*handle).telemetry),
+        stream_idx,
+        lo_ov,
+        logits_s,
+    );
+    if !dead_end_count_inout.is_null() {
+        *dead_end_count_inout = st.dead_end_count;
+    }
+    if !out_outcome.is_null() {
+        *out_outcome = outcome;
+    }
+}
+
+/// Evaluate rolling entropy breaker with v0.6 `log_only` awareness.
+/// Returns `true` if threshold tripped.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_entropy_step_v06_f32(
+    handle: *const LgGuardHandle,
+    entropy_state: *mut EntropyState,
+    stream_idx: u32,
+    log_only_override: i32,
+    logits: *mut f32,
+    vocab_size: usize,
+) -> bool {
+    if handle.is_null() || entropy_state.is_null() || logits.is_null() || vocab_size == 0 {
+        return false;
+    }
+    let g = &(*handle).inner;
+    let logits_s = slice::from_raw_parts_mut(logits, vocab_size);
+    let lo_ov = match log_only_override {
+        0 => false,
+        1 => true,
+        _ => g.mode == GuardMode::LogOnly,
+    };
+    let effective_log_only = lo_ov || g.entropy_action == RecoveryAction::LogOnly;
+    let force_eos = g.entropy_action == RecoveryAction::ForceEos;
+    let tripped = apply_entropy_breaker_mode_f32(
+        &g.entropy,
+        &mut *entropy_state,
+        g.eos_token_id,
+        effective_log_only,
+        force_eos,
+        logits_s,
+    );
+    if !tripped {
+        return false;
+    }
+    let scaled = ((*entropy_state).rolling_mean_nats * 1000.0) as i32;
+    if effective_log_only {
+        (*handle)
+            .telemetry
+            .record(LgEventKind::LogOnlyBlocked, stream_idx, g.eos_token_id, scaled);
+    } else {
+        (*handle)
+            .telemetry
+            .record(LgEventKind::EntropyTrip, stream_idx, g.eos_token_id, scaled);
+    }
+    true
+}
+
+fn json_escape_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Return a UTF-8 JSON array describing all built-in protection packs and their patterns.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_list_packs_json(out_buf: *mut LgByteBuf) -> i32 {
+    if out_buf.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    let mut s = String::from("[");
+    for (i, pack) in ALL_PACKS.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str("{\"name\":");
+        json_escape_str(pack.name, &mut s);
+        s.push_str(",\"description\":");
+        json_escape_str(pack.description, &mut s);
+        s.push_str(",\"patterns\":[");
+        for (j, pat) in pack.patterns.iter().enumerate() {
+            if j > 0 {
+                s.push(',');
+            }
+            json_escape_str(pat, &mut s);
+        }
+        s.push_str("]}");
+    }
+    s.push(']');
+    let mut bytes = s.into_bytes();
+    let res = LgByteBuf {
+        ptr: bytes.as_mut_ptr(),
+        len: bytes.len(),
+        cap: bytes.capacity(),
+    };
+    std::mem::forget(bytes);
+    *out_buf = res;
+    LgStatus::Ok as i32
 }

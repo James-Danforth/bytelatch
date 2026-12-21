@@ -10,7 +10,14 @@ from typing import TYPE_CHECKING, Any, overload
 import numpy as np
 import numpy.typing as npt
 
-from bytelatch._rust import _LOG2_E, ChoreoState, DeviceGuard, EntropyState, RustGuard
+from bytelatch._rust import (
+    _LOG2_E,
+    ChoreoState,
+    ConditionalState,
+    DeviceGuard,
+    EntropyState,
+    RustGuard,
+)
 from bytelatch.vocab import extract_tokenizer_csr
 
 if TYPE_CHECKING:
@@ -32,12 +39,14 @@ class GuardSession:
         telemetry: bool = False,
         telemetry_file_path: str | os.PathLike[str] | None = None,
         telemetry_interval_ms: int = 50,
+        log_only: bool | None = None,
     ) -> None:
         if num_streams < 1:
             raise ValueError(f"num_streams must be >= 1, got {num_streams}")
         self.guard = guard
         self.semantic_hook = semantic_hook
         self.telemetry_exporter: TelemetryExporter | None = None
+        self._log_only_override: bool | None = log_only
         self._num_streams = num_streams
         self._states: list[int] = [guard.start_text] * num_streams
         self._cursors: list[int] = [0] * num_streams
@@ -45,11 +54,25 @@ class GuardSession:
         self._choreo_states: list[ChoreoState] = [
             guard.new_choreo_state() for _ in range(num_streams)
         ]
+        self._cond_states: list[ConditionalState] = [
+            guard.new_conditional_state() for _ in range(num_streams)
+        ]
         self._device_guards: dict[str, DeviceGuard] = {}
         if telemetry or telemetry_file_path is not None:
             self.enable_telemetry(
                 file_path=telemetry_file_path, interval_ms=telemetry_interval_ms
             )
+
+    @property
+    def log_only(self) -> bool:
+        """Return True if this session is running in log_only (audit-only) mode."""
+        if self._log_only_override is not None:
+            return self._log_only_override
+        return self.guard.log_only
+
+    @log_only.setter
+    def log_only(self, enabled: bool) -> None:
+        self._log_only_override = bool(enabled)
 
     @classmethod
     def from_policy(
@@ -60,12 +83,13 @@ class GuardSession:
         vocab_size: int | None = None,
         eos_token_id: int | None = None,
         num_streams: int = 1,
+        log_only: bool | None = None,
     ) -> GuardSession:
         if isinstance(tokenizer_or_gguf, (str, os.PathLike)) and str(tokenizer_or_gguf).lower().endswith(".gguf"):
             guard = RustGuard.from_yaml_and_gguf(
                 policy, tokenizer_or_gguf, vocab_size=vocab_size, eos_token_id=eos_token_id
             )
-            return cls(guard, num_streams=num_streams)
+            return cls(guard, num_streams=num_streams, log_only=log_only)
 
         tok_offsets, tok_bytes, v_sz, eos_id = extract_tokenizer_csr(
             tokenizer_or_gguf, vocab_size=vocab_size, eos_token_id=eos_token_id
@@ -73,11 +97,21 @@ class GuardSession:
         guard = RustGuard.from_yaml_and_vocab(
             policy, tok_offsets, tok_bytes, vocab_size=v_sz, eos_token_id=eos_id
         )
-        return cls(guard, num_streams=num_streams)
+        return cls(guard, num_streams=num_streams, log_only=log_only)
 
     @classmethod
-    def from_lgb(cls, lgb_path: str | os.PathLike[str], *, num_streams: int = 1) -> GuardSession:
-        return cls(RustGuard.from_lgb_file(Path(lgb_path)), num_streams=num_streams)
+    def from_lgb(
+        cls,
+        lgb_path: str | os.PathLike[str],
+        *,
+        num_streams: int = 1,
+        log_only: bool | None = None,
+    ) -> GuardSession:
+        return cls(
+            RustGuard.from_lgb_file(Path(lgb_path)),
+            num_streams=num_streams,
+            log_only=log_only,
+        )
 
     @property
     def num_streams(self) -> int:
@@ -132,6 +166,18 @@ class GuardSession:
         """Return the list of unlocked `require_prior` rule IDs for `stream_idx`."""
         cst = self._choreo_states[stream_idx]
         return [rid for i, rid in enumerate(self.guard.choreo_rule_ids) if cst.is_unlocked(i)]
+
+    def _resolve_cond_idx(self, rule: int | str) -> int:
+        if isinstance(rule, str):
+            try:
+                return self.guard.conditional_rule_ids.index(rule)
+            except ValueError as exc:
+                raise KeyError(f"Unknown conditional rule id: {rule!r}") from exc
+        return int(rule)
+
+    def is_conditional_active(self, rule: int | str, stream_idx: int = 0) -> bool:
+        """Return True if conditional context rule `rule` is currently active."""
+        return self._cond_states[stream_idx].is_active(self._resolve_cond_idx(rule))
 
     def accept_prompt(
         self,
@@ -209,11 +255,13 @@ class GuardSession:
             self._cursors.extend([0] * extra)
             self._entropy_states.extend(EntropyState() for _ in range(extra))
             self._choreo_states.extend(self.guard.new_choreo_state() for _ in range(extra))
+            self._cond_states.extend(self.guard.new_conditional_state() for _ in range(extra))
         elif num_streams < self._num_streams:
             self._states = self._states[:num_streams]
             self._cursors = self._cursors[:num_streams]
             self._entropy_states = self._entropy_states[:num_streams]
             self._choreo_states = self._choreo_states[:num_streams]
+            self._cond_states = self._cond_states[:num_streams]
         self._num_streams = num_streams
 
     def reset(self, stream_idx: int | None = None, *, keep_latches: bool = False) -> None:
@@ -224,6 +272,7 @@ class GuardSession:
                 self._cursors[i] = 0
                 self._entropy_states[i].reset()
                 self.guard.reset_choreo_state(self._choreo_states[i], keep_latches=keep_latches)
+                self.guard.reset_conditional_state(self._cond_states[i])
             if self.semantic_hook is not None and not keep_latches:
                 self.semantic_hook.reset()
         else:
@@ -233,6 +282,7 @@ class GuardSession:
             self.guard.reset_choreo_state(
                 self._choreo_states[stream_idx], keep_latches=keep_latches
             )
+            self.guard.reset_conditional_state(self._cond_states[stream_idx])
 
     def state(self, stream_idx: int = 0) -> int:
         return self._states[stream_idx]
@@ -256,6 +306,8 @@ class GuardSession:
                 self.guard.accept_choreo_token(
                     self._choreo_states[stream_idx], tid, is_prompt=False
                 )
+            if self.guard.num_conditional_rules > 0:
+                self.guard.accept_conditional_token(self._cond_states[stream_idx], tid)
             return q
         arr = np.asarray(tokens, dtype=np.int32).ravel()
         if arr.size == 0:
@@ -267,6 +319,8 @@ class GuardSession:
                     self.guard.accept_choreo_tokens(
                         self._choreo_states[stream_idx], arr[:-1], is_prompt=False
                     )
+                if self.guard.num_conditional_rules > 0:
+                    self.guard.accept_conditional_tokens(self._cond_states[stream_idx], arr[:-1])
             self.reset(stream_idx, keep_latches=True)
             return self._states[stream_idx]
         q = self.guard.accept_tokens(self._states[stream_idx], arr)
@@ -276,6 +330,8 @@ class GuardSession:
             self.guard.accept_choreo_tokens(
                 self._choreo_states[stream_idx], arr, is_prompt=False
             )
+        if self.guard.num_conditional_rules > 0:
+            self.guard.accept_conditional_tokens(self._cond_states[stream_idx], arr)
         return q
 
     def sync_output_ids(
@@ -299,7 +355,28 @@ class GuardSession:
             self.guard.accept_choreo_tokens(
                 self._choreo_states[stream_idx], arr, is_prompt=False
             )
+        if self.guard.num_conditional_rules > 0:
+            self.guard.accept_conditional_tokens(self._cond_states[stream_idx], arr)
         return q
+
+    def _apply_1d_numpy(self, idx: int, logits_1d: npt.NDArray[np.float32]) -> None:
+        outcome = self.guard.apply_full_1d(
+            self._states[idx],
+            logits_1d,
+            choreo_state=self._choreo_states[idx] if self.guard.num_choreo_rules > 0 else None,
+            cond_state=self._cond_states[idx] if self.guard.num_conditional_rules > 0 else None,
+            stream_idx=idx,
+            log_only_override=self._log_only_override,
+        )
+        if outcome.forced_eos:
+            return
+        if self.guard.entropy_enabled:
+            self.guard.apply_entropy_v06_1d(
+                self._entropy_states[idx],
+                logits_1d,
+                stream_idx=idx,
+                log_only_override=self._log_only_override,
+            )
 
     def _get_device_guard(self, device: torch.device) -> DeviceGuard:
         key = str(device)
@@ -311,12 +388,18 @@ class GuardSession:
 
     @overload
     def apply(
-        self, logits: npt.NDArray[np.float32], *, stream_indices: Sequence[int] | None = None
+        self,
+        logits: npt.NDArray[np.float32],
+        *,
+        stream_indices: Sequence[int] | None = None,
     ) -> npt.NDArray[np.float32]: ...
 
     @overload
     def apply(
-        self, logits: torch.Tensor, *, stream_indices: Sequence[int] | None = None
+        self,
+        logits: torch.Tensor,
+        *,
+        stream_indices: Sequence[int] | None = None,
     ) -> torch.Tensor: ...
 
     def apply(
@@ -331,6 +414,7 @@ class GuardSession:
                 and self.semantic_hook.force_eos
                 and self.semantic_hook.triggered
                 and self.guard.eos_token_id >= 0
+                and not self.log_only
             )
             if logits.ndim == 1:
                 idx = 0 if stream_indices is None else int(stream_indices[0])
@@ -338,14 +422,7 @@ class GuardSession:
                     logits[:] = -np.inf
                     logits[self.guard.eos_token_id] = 0.0
                     return logits
-                if self.guard.num_choreo_rules > 0:
-                    self.guard.apply_dense_1d_choreo(
-                        self._states[idx], self._choreo_states[idx], logits
-                    )
-                else:
-                    self.guard.apply_dense_1d(self._states[idx], logits)
-                if self.guard.entropy_enabled:
-                    self.guard.apply_entropy_1d(self._entropy_states[idx], logits)
+                self._apply_1d_numpy(idx, logits)
                 return logits
             if logits.ndim == 2:
                 b = int(logits.shape[0])
@@ -354,23 +431,32 @@ class GuardSession:
                     logits[:] = -np.inf
                     logits[:, self.guard.eos_token_id] = 0.0
                     return logits
-                if self.guard.num_choreo_rules > 0:
-                    for r, idx in enumerate(indices):
-                        if idx >= 0:
-                            self.guard.apply_dense_1d_choreo(
-                                self._states[idx], self._choreo_states[idx], logits[r]
-                            )
-                else:
+                use_fast_batch = (
+                    self.guard.num_choreo_rules == 0
+                    and self.guard.num_conditional_rules == 0
+                    and self.guard.block_recovery_action == 0
+                    and not self.log_only
+                )
+                if use_fast_batch:
                     row_states = np.fromiter(
                         (self._states[i] if i >= 0 else -1 for i in indices),
                         dtype=np.int32,
                         count=b,
                     )
                     self.guard.apply_dense_batch(row_states, logits)
-                if self.guard.entropy_enabled:
+                    if self.guard.entropy_enabled:
+                        for r, idx in enumerate(indices):
+                            if idx >= 0:
+                                self.guard.apply_entropy_v06_1d(
+                                    self._entropy_states[idx],
+                                    logits[r],
+                                    stream_idx=idx,
+                                    log_only_override=self._log_only_override,
+                                )
+                else:
                     for r, idx in enumerate(indices):
                         if idx >= 0:
-                            self.guard.apply_entropy_1d(self._entropy_states[idx], logits[r])
+                            self._apply_1d_numpy(idx, logits[r])
                 return logits
             raise ValueError(f"Expected 1D or 2D logits array, got shape {logits.shape}")
 
@@ -384,9 +470,9 @@ class GuardSession:
             raise ValueError(f"Expected 1D or 2D logits tensor, got shape {tuple(logits.shape)}")
 
         b = int(logits_2d.shape[0])
-        indices = range(b) if stream_indices is None else stream_indices
+        torch_indices: Sequence[int] = range(b) if stream_indices is None else stream_indices
         row_states_np = np.fromiter(
-            (self._states[i] if i >= 0 else -1 for i in indices),
+            (self._states[i] if i >= 0 else -1 for i in torch_indices),
             dtype=np.int32,
             count=b,
         )

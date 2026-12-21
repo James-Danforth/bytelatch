@@ -11,13 +11,16 @@
 
 pub mod choreography;
 pub mod compiler;
+pub mod conditionals;
 pub mod dfa;
 pub mod engine;
 pub mod entropy;
 pub mod ffi;
 pub mod gguf;
 pub mod lgb;
+pub mod packs;
 pub mod policy;
+pub mod recovery;
 pub mod telemetry;
 
 pub use choreography::{
@@ -25,19 +28,28 @@ pub use choreography::{
     ChoreoScope, ChoreoState, CompiledChoreoRule, RequirePriorRule, MAX_CHOREO_RULES,
 };
 pub use compiler::compile_ban_bits;
+pub use conditionals::{
+    accept_conditional_token, apply_conditionals_dense_f32, compile_conditional_rules,
+    CompiledConditionalRule, ConditionalApplyResult, ConditionalRule, ConditionalState,
+    MAX_CONDITIONAL_RULES,
+};
 pub use dfa::{compile_dfa, normalize_policy, ByteDfa, PatternSpec};
 pub use engine::{
     accept_token, accept_tokens, apply_dense_batch_f32, apply_dense_f32,
-    apply_dense_with_choreo_f32, apply_dense_with_telemetry_f32, apply_sparse_f32, LgStream,
+    apply_dense_with_choreo_f32, apply_dense_with_telemetry_f32, apply_full_f32, apply_sparse_f32,
+    LgApplyOutcome, LgStream,
 };
+pub use recovery::{force_eos_logits, GuardMode, RecoveryAction};
 pub use telemetry::{
     LgEventKind, LgTelemetryCounters, LgTelemetryEvent, TelemetryRing, TELEMETRY_RING_CAPACITY,
 };
 pub use entropy::{
-    apply_entropy_breaker_f32, shannon_entropy_nats, EntropyConfig, EntropyState, EntropyUnit,
+    apply_entropy_breaker_f32, apply_entropy_breaker_mode_f32, shannon_entropy_nats,
+    EntropyConfig, EntropyState, EntropyUnit,
 };
 pub use gguf::{compile_guard_rust, extract_vocab_from_gguf, VocabBytes};
 pub use lgb::{crc32_ieee, DeadEndMode, LgStatus, OwnedGuard};
+pub use packs::{get_pack, valid_pack_names, ProtectionPack, ALL_PACKS};
 pub use policy::{load_policy, parse_policy, BlockRules, Limits, Policy, WordBoundary};
 
 #[cfg(test)]
@@ -86,9 +98,13 @@ mod tests {
             eos_token_id: 0,
             on_dead_end: mode,
             allow_opt_out: false,
+            mode: GuardMode::Enforce,
+            block_action: RecoveryAction::Mask,
             entropy: EntropyConfig::default(),
+            entropy_action: RecoveryAction::ForceEos,
             soft_penalty: 0.0,
             choreo_rules: Vec::new(),
+            conditional_rules: Vec::new(),
             policy_sha256_16: [0x11; 16],
             vocab_sha256_16: [0x22; 16],
             delta,
@@ -450,5 +466,178 @@ block:
         // Multi-byte prefixes "ab" (2/4 -> 8.0) and "abc" (3/4 -> 7.0) -> smoothly decreasing!
         assert!((logits[2] - 8.0).abs() < 1e-4, "got {}", logits[2]);
         assert!((logits[3] - 7.0).abs() < 1e-4, "got {}", logits[3]);
+    }
+
+    #[test]
+    fn test_v06_log_only_conditionals_and_recovery_roundtrip() {
+        let yml = r#"
+version: "0.6"
+mode: log_only
+block:
+  words: ["secret_key"]
+  action: force_eos
+conditionals:
+  - id: no_rm_in_shell
+    when_inside:
+      enter: "<tool_call>"
+      exit: "</tool_call>"
+    block: "rm -rf"
+    action: mask
+"#;
+        let pol = parse_policy(yml, None).unwrap();
+        assert_eq!(pol.mode, GuardMode::LogOnly);
+        assert_eq!(pol.conditionals.len(), 1);
+        assert_eq!(pol.block_action, RecoveryAction::ForceEos);
+
+        let pieces: [&[u8]; 5] = [b"", b"<tool_call>", b"</tool_call>", b"rm -rf", b"secret_key"];
+        let mut tok_offsets = vec![0i32];
+        let mut tok_bytes = Vec::new();
+        for p in pieces {
+            tok_bytes.extend_from_slice(p);
+            tok_offsets.push(tok_bytes.len() as i32);
+        }
+        let vocab = VocabBytes {
+            vocab_size: pieces.len(),
+            eos_token_id: 0,
+            special_count: 1,
+            tok_offsets,
+            tok_bytes,
+        };
+        let guard = compile_guard_rust(&pol, &vocab).unwrap();
+        let lgb = guard.to_lgb_bytes();
+        let reloaded = OwnedGuard::from_lgb_bytes(&lgb, true).unwrap();
+        assert_eq!(reloaded.mode, GuardMode::LogOnly);
+        assert_eq!(reloaded.conditional_rules.len(), 1);
+        assert_eq!(reloaded.block_action, RecoveryAction::ForceEos);
+
+        // Log-only mode: top-1 is secret_key (4) -> NOT mutated, log_only telemetry recorded!
+        let ring = TelemetryRing::new(true);
+        let mut st = LgStream::new(&reloaded);
+        let mut cond_st = ConditionalState::init_for_rules(&reloaded.conditional_rules);
+
+        let mut logits = [0.0f32; 5];
+        logits[4] = 9.0;
+        let out_lo = apply_full_f32(
+            &reloaded,
+            &mut st,
+            None,
+            Some(&mut cond_st),
+            Some(&ring),
+            0,
+            None,
+            &mut logits,
+        );
+        assert!(out_lo.log_only_triggered);
+        assert_eq!(logits[4], 9.0);
+        assert_eq!(ring.counters().log_only_interventions_total, 1);
+
+        // Enforce override: top-1 is secret_key (4) with action: force_eos -> forces EOS (0)!
+        let mut logits_eos = [0.0f32; 5];
+        logits_eos[4] = 9.0;
+        let out_eos = apply_full_f32(
+            &reloaded,
+            &mut st,
+            None,
+            Some(&mut cond_st),
+            Some(&ring),
+            0,
+            Some(false),
+            &mut logits_eos,
+        );
+        assert!(out_eos.forced_eos);
+        assert_eq!(logits_eos[0], 0.0);
+        assert!(logits_eos[4].is_infinite() && logits_eos[4].is_sign_negative());
+
+        // Outside <tool_call>, rm -rf (3) is ALLOWED!
+        let mut logits2 = [0.0f32; 5];
+        logits2[3] = 8.0;
+        apply_full_f32(
+            &reloaded,
+            &mut st,
+            None,
+            Some(&mut cond_st),
+            Some(&ring),
+            0,
+            Some(false),
+            &mut logits2,
+        );
+        assert_eq!(logits2[3], 8.0);
+
+        // Enter <tool_call> (1): now rm -rf (3) is MASKED!
+        accept_conditional_token(
+            &reloaded.conditional_rules,
+            &reloaded.tok_offsets,
+            &reloaded.tok_bytes,
+            reloaded.vocab_size,
+            &mut cond_st,
+            1,
+        );
+        assert!(cond_st.is_active(0));
+        let mut logits3 = [0.0f32; 5];
+        logits3[3] = 8.0;
+        apply_full_f32(
+            &reloaded,
+            &mut st,
+            None,
+            Some(&mut cond_st),
+            Some(&ring),
+            0,
+            Some(false),
+            &mut logits3,
+        );
+        assert!(logits3[3].is_infinite() && logits3[3].is_sign_negative());
+
+        // Exit </tool_call> (2): rm -rf (3) is ALLOWED again!
+        accept_conditional_token(
+            &reloaded.conditional_rules,
+            &reloaded.tok_offsets,
+            &reloaded.tok_bytes,
+            reloaded.vocab_size,
+            &mut cond_st,
+            2,
+        );
+        assert!(!cond_st.is_active(0));
+    }
+
+    #[test]
+    fn test_v06_protection_packs_and_exclude() {
+        // Every built-in pack should have ~50 non-empty patterns
+        assert_eq!(ALL_PACKS.len(), 5);
+        for pack in ALL_PACKS {
+            assert!(
+                pack.patterns.len() >= 45 && pack.patterns.len() <= 55,
+                "pack {} has {} patterns",
+                pack.name,
+                pack.patterns.len()
+            );
+        }
+
+        // Global block with packs + extra word + exclude
+        let yml = r#"
+version: "0.6"
+block:
+  packs: ["secrets"]
+  words: ["my_custom_token"]
+  exclude: ["AKIA", "ghp_"]
+conditionals:
+  - id: safe_sql
+    when_inside:
+      enter: "<sql>"
+      exit: "</sql>"
+    packs: ["sql_destructive"]
+    exclude: ["DELETE FROM"]
+"#;
+        let pol = parse_policy(yml, None).unwrap();
+        assert!(pol.block.words.iter().any(|w| w == "my_custom_token"));
+        assert!(pol.block.words.iter().any(|w| w == "sk-proj-"));
+        assert!(!pol.block.words.iter().any(|w| w == "AKIA"));
+        assert!(!pol.block.words.iter().any(|w| w == "ghp_"));
+        assert!(pol.conditionals[0].block.words.iter().any(|w| w == "DROP TABLE"));
+        assert!(!pol.conditionals[0].block.words.iter().any(|w| w == "DELETE FROM"));
+
+        // Unknown pack fails loudly with valid pack list
+        let bad = "version: \"0.6\"\nblock:\n  packs: [\"nonexistent_pack\"]\n";
+        let err = parse_policy(bad, None).unwrap_err();
+        assert!(err.contains("unknown pack"), "got: {err}");
     }
 }
