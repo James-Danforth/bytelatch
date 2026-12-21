@@ -531,6 +531,46 @@ if HAS_TRITON:
         logit_ptrs = logits_ptr + row * logits_row_stride + t_offs
         tl.store(logit_ptrs, float("-inf"), mask=t_valid & is_banned)
 
+    @triton.jit
+    def _apply_soft_penalty_kernel(
+        logits_ptr,
+        logits_row_stride,
+        row_states_ptr,
+        row_latches_ptr,
+        rule_bit_mask,
+        use_latches: tl.constexpr,
+        pen_offsets_ptr,
+        pen_tids_ptr,
+        pen_ratios_ptr,
+        alpha,
+        vocab_size,
+        num_states,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """v0.5 zero-sync GPU sparse prefix-depth soft logit penalty."""
+        row = tl.program_id(0).to(tl.int64)
+        if use_latches:
+            latch = tl.load(row_latches_ptr + row)
+            if (latch & rule_bit_mask) != 0:
+                return
+        q = tl.load(row_states_ptr + row)
+        if q < 0 or q >= num_states:
+            return
+        start = tl.load(pen_offsets_ptr + q)
+        end = tl.load(pen_offsets_ptr + q + 1)
+        if start >= end:
+            return
+        row_logits = logits_ptr + row * logits_row_stride
+        for base in range(start, end, BLOCK_SIZE):
+            offs = base + tl.arange(0, BLOCK_SIZE)
+            mask = offs < end
+            tids = tl.load(pen_tids_ptr + offs, mask=mask, other=0)
+            ratios = tl.load(pen_ratios_ptr + offs, mask=mask, other=0.0)
+            valid = mask & (tids >= 0) & (tids < vocab_size)
+            cur = tl.load(row_logits + tids, mask=valid, other=float("-inf"))
+            finite = valid & (cur > float("-inf"))
+            tl.store(row_logits + tids, cur - alpha * ratios, mask=finite)
+
     @triton.jit  # type: ignore[untyped-decorator]
     def _advance_choreo_rule_kernel(
         slot_prior_state_ptr,
@@ -738,5 +778,48 @@ def apply_choreo_rule_mask(
         num_states,
         BLOCK_SIZE=block_size,
         num_warps=4,
+    )
+    return logits
+
+
+def apply_soft_penalty(
+    logits: torch.Tensor,
+    row_states: torch.Tensor,
+    alpha: float,
+    pen_offsets: torch.Tensor | None,
+    pen_tids: torch.Tensor | None,
+    pen_ratios: torch.Tensor | None,
+    vocab_size: int,
+    num_states: int,
+    *,
+    row_latches: torch.Tensor | None = None,
+    rule_idx: int = -1,
+) -> torch.Tensor:
+    """Apply v0.5 sparse prefix-depth soft logit penalties on GPU (zero host sync)."""
+    if alpha <= 0.0 or pen_offsets is None or pen_tids is None or pen_ratios is None:
+        return logits
+    _require_triton()
+    num_rows = int(logits.shape[0])
+    if num_rows == 0:
+        return logits
+    v = min(int(logits.shape[1]), vocab_size)
+    use_latches = row_latches is not None and rule_idx >= 0
+    latches_arg = row_latches if row_latches is not None else row_states
+    rule_bit = (1 << int(rule_idx)) if rule_idx >= 0 else 0
+    _apply_soft_penalty_kernel[(num_rows,)](
+        logits,
+        logits.stride(0),
+        row_states,
+        latches_arg,
+        rule_bit,
+        use_latches,
+        pen_offsets,
+        pen_tids,
+        pen_ratios,
+        float(alpha),
+        v,
+        num_states,
+        BLOCK_SIZE=128,
+        num_warps=2,
     )
     return logits

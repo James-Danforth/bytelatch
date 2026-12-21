@@ -9,12 +9,13 @@ executes natively in Rust (`crates/bytelatch_core`).
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -56,6 +57,7 @@ class _LgGuardInfo(ctypes.Structure):
         ("entropy_min_tokens", ctypes.c_uint32),
         ("num_choreo_rules", ctypes.c_uint32),
         ("soft_penalty", ctypes.c_float),
+        ("policy_sha256_16", ctypes.c_uint8 * 16),
     ]
 
 
@@ -303,6 +305,34 @@ def get_lib() -> ctypes.CDLL:
     lib.lg_rust_telemetry_reset.argtypes = [ctypes.c_void_p]
     lib.lg_rust_telemetry_reset.restype = None
 
+    lib.lg_rust_policy_meta_json.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
+    ]
+    lib.lg_rust_policy_meta_json.restype = ctypes.c_int32
+
+    lib.lg_rust_explain_yaml_json.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
+    ]
+    lib.lg_rust_explain_yaml_json.restype = ctypes.c_int32
+
+    lib.lg_rust_guard_prefix_penalties_len.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.lg_rust_guard_prefix_penalties_len.restype = ctypes.c_size_t
+
+    lib.lg_rust_guard_prefix_penalties_copy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.lg_rust_guard_prefix_penalties_copy.restype = ctypes.c_int32
+
     _LIB = lib
     return lib
 
@@ -365,6 +395,67 @@ def contains_banned_text(yaml_text: str, text: str | bytes) -> bool:
     return rc == 1
 
 
+def policy_meta_json(yaml_text: str) -> dict[str, Any]:
+    """Parse `guard.yml` in Rust and return metadata (telemetry config, rule_ids, sha256)."""
+    lib = get_lib()
+    out_buf = _LgByteBuf(0, 0, 0)
+    err_buf = _LgByteBuf(0, 0, 0)
+    rc = int(
+        lib.lg_rust_policy_meta_json(
+            yaml_text.encode("utf-8"), ctypes.byref(out_buf), ctypes.byref(err_buf)
+        )
+    )
+    try:
+        if rc != 0:
+            msg = (
+                ctypes.string_at(err_buf.ptr, err_buf.len).decode("utf-8", errors="replace")
+                if err_buf.ptr
+                else f"Policy validation failed (status={rc})"
+            )
+            raise PolicyError(msg)
+        raw = ctypes.string_at(out_buf.ptr, out_buf.len).decode("utf-8")
+        res: dict[str, Any] = json.loads(raw)
+        return res
+    finally:
+        if out_buf.ptr:
+            lib.lg_rust_bytes_free(out_buf)
+        if err_buf.ptr:
+            lib.lg_rust_bytes_free(err_buf)
+
+
+def explain_policy_yaml(yaml_text: str, text: str) -> dict[str, Any]:
+    """Evaluate `text` against `guard.yml` in Rust and return diagnostic details."""
+    lib = get_lib()
+    arr = np.frombuffer(text.encode("utf-8"), dtype=np.uint8)
+    out_buf = _LgByteBuf(0, 0, 0)
+    err_buf = _LgByteBuf(0, 0, 0)
+    rc = int(
+        lib.lg_rust_explain_yaml_json(
+            yaml_text.encode("utf-8"),
+            arr.ctypes.data if arr.size > 0 else 0,
+            int(arr.size),
+            ctypes.byref(out_buf),
+            ctypes.byref(err_buf),
+        )
+    )
+    try:
+        if rc != 0:
+            msg = (
+                ctypes.string_at(err_buf.ptr, err_buf.len).decode("utf-8", errors="replace")
+                if err_buf.ptr
+                else f"Policy explain failed (status={rc})"
+            )
+            raise PolicyError(msg)
+        raw = ctypes.string_at(out_buf.ptr, out_buf.len).decode("utf-8")
+        res: dict[str, Any] = json.loads(raw)
+        return res
+    finally:
+        if out_buf.ptr:
+            lib.lg_rust_bytes_free(out_buf)
+        if err_buf.ptr:
+            lib.lg_rust_bytes_free(err_buf)
+
+
 @dataclass
 class DeviceChoreoRule:
     """GPU-resident view of a single v0.3 `require_prior` rule."""
@@ -379,6 +470,9 @@ class DeviceChoreoRule:
     block_start_text: int
     block_delta: torch.Tensor
     block_ban_bits: torch.Tensor
+    block_prefix_pen_offsets: torch.Tensor | None = None
+    block_prefix_pen_tids: torch.Tensor | None = None
+    block_prefix_pen_ratios: torch.Tensor | None = None
 
 
 @dataclass
@@ -401,6 +495,10 @@ class DeviceGuard:
     max_entropy_nats: float = float("inf")
     entropy_window: int = 8
     entropy_min_tokens: int = 16
+    soft_penalty: float = 0.0
+    prefix_pen_offsets: torch.Tensor | None = None
+    prefix_pen_tids: torch.Tensor | None = None
+    prefix_pen_ratios: torch.Tensor | None = None
     choreo_rules: tuple[DeviceChoreoRule, ...] = ()
 
 
@@ -438,6 +536,14 @@ class RustGuard:
         self.entropy_min_tokens: int = int(info.entropy_min_tokens)
         self.num_choreo_rules: int = int(info.num_choreo_rules)
         self.soft_penalty: float = float(info.soft_penalty)
+        self.policy_sha256_16: str = bytes(info.policy_sha256_16).hex()
+        self.telemetry_config: dict[str, Any] = {
+            "log_level": "info",
+            "file_path": None,
+            "export_interval_ms": 50,
+            "otel_enabled": True,
+            "otel_service_name": "bytelatch",
+        }
         self.choreo_rule_ids: tuple[str, ...] = tuple(
             self._read_choreo_rule_id(i) for i in range(self.num_choreo_rules)
         )
@@ -504,7 +610,14 @@ class RustGuard:
                 lib.lg_rust_bytes_free(out_buf)
             if err_buf.ptr:
                 lib.lg_rust_bytes_free(err_buf)
-        return cls(lgb, verify_tables=False)
+        guard = cls(lgb, verify_tables=False)
+        try:
+            meta = policy_meta_json(yaml_text)
+            if isinstance(meta.get("telemetry"), dict):
+                guard.telemetry_config.update(meta["telemetry"])
+        except Exception:
+            pass
+        return guard
 
     @classmethod
     def from_yaml_and_vocab(
@@ -554,7 +667,14 @@ class RustGuard:
                 lib.lg_rust_bytes_free(out_buf)
             if err_buf.ptr:
                 lib.lg_rust_bytes_free(err_buf)
-        return cls(lgb, verify_tables=False)
+        guard = cls(lgb, verify_tables=False)
+        try:
+            meta = policy_meta_json(yaml_text)
+            if isinstance(meta.get("telemetry"), dict):
+                guard.telemetry_config.update(meta["telemetry"])
+        except Exception:
+            pass
+        return guard
 
     def close(self) -> None:
         if getattr(self, "_handle", 0):
@@ -733,6 +853,36 @@ class RustGuard:
     def reset_telemetry(self) -> None:
         self._lib.lg_rust_telemetry_reset(self._handle)
 
+    def _export_prefix_penalty_csr(
+        self, rule_idx: int, num_states: int, dev: torch.device
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if self.soft_penalty <= 0.0:
+            return (None, None, None)
+        import torch
+
+        nnz = int(self._lib.lg_rust_guard_prefix_penalties_len(self._handle, int(rule_idx)))
+        if nnz == 0:
+            return (None, None, None)
+        offsets_np = np.empty(num_states + 1, dtype=np.int32)
+        tids_np = np.empty(nnz, dtype=np.int32)
+        ratios_np = np.empty(nnz, dtype=np.float32)
+        rc = int(
+            self._lib.lg_rust_guard_prefix_penalties_copy(
+                self._handle,
+                int(rule_idx),
+                offsets_np.ctypes.data,
+                tids_np.ctypes.data,
+                ratios_np.ctypes.data,
+            )
+        )
+        if rc != 0:
+            return (None, None, None)
+        return (
+            torch.from_numpy(offsets_np).to(dev),
+            torch.from_numpy(tids_np).to(dev),
+            torch.from_numpy(ratios_np).to(dev),
+        )
+
     def to_device(self, device: torch.device | str) -> DeviceGuard:
         """Upload the 64B-aligned `.lgb` sections directly to a PyTorch device (CUDA/XPU/CPU)."""
         import torch
@@ -756,7 +906,7 @@ class RustGuard:
             magic, num_rules = struct.unpack_from("<II", mv, cur)
             if magic == 0x31524843 and 0 < num_rules <= 32 and cur < total_file_bytes:
                 cur += 8
-                for _ in range(num_rules):
+                for r_idx in range(num_rules):
                     scope, sp, p_start, sb, b_start, id_len = struct.unpack_from("<IiiiiI", mv, cur)
                     cur += 24
                     rule_id = bytes(mv[cur : cur + id_len]).decode("utf-8", errors="replace")
@@ -786,6 +936,10 @@ class RustGuard:
                     )
                     cur += sb * w * 4
 
+                    b_pen_off, b_pen_tids, b_pen_ratios = self._export_prefix_penalty_csr(
+                        r_idx, int(sb), dev
+                    )
+
                     choreo_list.append(
                         DeviceChoreoRule(
                             id=rule_id,
@@ -798,8 +952,13 @@ class RustGuard:
                             block_start_text=int(b_start),
                             block_delta=torch.from_numpy(b_delta_np).to(dev),
                             block_ban_bits=torch.from_numpy(b_ban_np).to(dev),
+                            block_prefix_pen_offsets=b_pen_off,
+                            block_prefix_pen_tids=b_pen_tids,
+                            block_prefix_pen_ratios=b_pen_ratios,
                         )
                     )
+
+        pen_off, pen_tids, pen_ratios = self._export_prefix_penalty_csr(-1, s, dev)
 
         return DeviceGuard(
             device=dev,
@@ -818,5 +977,9 @@ class RustGuard:
             max_entropy_nats=self.max_entropy_nats,
             entropy_window=self.entropy_window,
             entropy_min_tokens=self.entropy_min_tokens,
+            soft_penalty=self.soft_penalty,
+            prefix_pen_offsets=pen_off,
+            prefix_pen_tids=pen_tids,
+            prefix_pen_ratios=pen_ratios,
             choreo_rules=tuple(choreo_list),
         )

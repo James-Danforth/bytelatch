@@ -602,6 +602,7 @@ pub struct LgGuardInfo {
     pub entropy_min_tokens: u32,
     pub num_choreo_rules: u32,
     pub soft_penalty: f32,
+    pub policy_sha256_16: [u8; 16],
 }
 
 #[no_mangle]
@@ -630,6 +631,7 @@ pub unsafe extern "C" fn lg_rust_guard_info(
         entropy_min_tokens: g.entropy.min_output_tokens,
         num_choreo_rules: g.choreo_rules.len() as u32,
         soft_penalty: g.soft_penalty,
+        policy_sha256_16: g.policy_sha256_16,
     };
     LgStatus::Ok as i32
 }
@@ -939,4 +941,264 @@ pub unsafe extern "C" fn lg_rust_telemetry_reset(handle: *const LgGuardHandle) {
     if !handle.is_null() {
         (*handle).telemetry.reset();
     }
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+unsafe fn write_byte_buf(out_buf: *mut LgByteBuf, bytes: Vec<u8>) {
+    let mut v = bytes;
+    let b = LgByteBuf {
+        ptr: v.as_mut_ptr(),
+        len: v.len(),
+        cap: v.capacity(),
+    };
+    std::mem::forget(v);
+    *out_buf = b;
+}
+
+/// Parse `policy_yaml` and return JSON metadata (telemetry config, rule IDs, opt-out, sha256).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_policy_meta_json(
+    policy_yaml: *const c_char,
+    out_buf: *mut LgByteBuf,
+    out_err: *mut LgByteBuf,
+) -> i32 {
+    if policy_yaml.is_null() || out_buf.is_null() {
+        if !out_err.is_null() {
+            write_byte_buf(out_err, b"null pointer passed to lg_rust_policy_meta_json".to_vec());
+        }
+        return LgStatus::ErrNull as i32;
+    }
+    let Ok(yaml_str) = CStr::from_ptr(policy_yaml).to_str() else {
+        if !out_err.is_null() {
+            write_byte_buf(out_err, b"policy_yaml is not valid UTF-8".to_vec());
+        }
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let policy = match parse_policy(yaml_str, None) {
+        Ok(p) => p,
+        Err(e) => {
+            if !out_err.is_null() {
+                write_byte_buf(out_err, e.into_bytes());
+            }
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+
+    let fp_json = match &policy.telemetry.file_path {
+        Some(fp) => json_escape_str(fp),
+        None => "null".to_string(),
+    };
+    let rule_ids_json: Vec<String> = policy
+        .require_prior
+        .iter()
+        .map(|r| json_escape_str(&r.id))
+        .collect();
+    let json = format!(
+        "{{\"version\":{},\"sha256_hex\":{},\"allow_opt_out\":{},\"soft_penalty\":{},\"rule_ids\":[{}],\"telemetry\":{{\"log_level\":{},\"file_path\":{},\"export_interval_ms\":{},\"otel_enabled\":{},\"otel_service_name\":{}}}}}",
+        json_escape_str(&policy.version),
+        json_escape_str(&policy.sha256_hex),
+        policy.allow_opt_out,
+        policy.soft_penalty,
+        rule_ids_json.join(","),
+        json_escape_str(&policy.telemetry.log_level),
+        fp_json,
+        policy.telemetry.export_interval_ms,
+        policy.telemetry.otel_enabled,
+        json_escape_str(&policy.telemetry.otel_service_name),
+    );
+    write_byte_buf(out_buf, json.into_bytes());
+    LgStatus::Ok as i32
+}
+
+/// Evaluate `text` against `policy_yaml` and return detailed JSON diagnostics.
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_explain_yaml_json(
+    policy_yaml: *const c_char,
+    text: *const u8,
+    text_len: usize,
+    out_buf: *mut LgByteBuf,
+    out_err: *mut LgByteBuf,
+) -> i32 {
+    if policy_yaml.is_null() || out_buf.is_null() || (text_len > 0 && text.is_null()) {
+        if !out_err.is_null() {
+            write_byte_buf(out_err, b"null pointer passed to lg_rust_explain_yaml_json".to_vec());
+        }
+        return LgStatus::ErrNull as i32;
+    }
+    let Ok(yaml_str) = CStr::from_ptr(policy_yaml).to_str() else {
+        if !out_err.is_null() {
+            write_byte_buf(out_err, b"policy_yaml is not valid UTF-8".to_vec());
+        }
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let policy = match parse_policy(yaml_str, None) {
+        Ok(p) => p,
+        Err(e) => {
+            if !out_err.is_null() {
+                write_byte_buf(out_err, e.into_bytes());
+            }
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    let bytes = if text_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(text, text_len)
+    };
+    let patterns = normalize_policy(&policy.block);
+    let dfa = match compile_dfa(&patterns, policy.limits.max_dfa_states, true) {
+        Ok(d) => d,
+        Err(e) => {
+            if !out_err.is_null() {
+                write_byte_buf(out_err, e.into_bytes());
+            }
+            return LgStatus::ErrCorruptBounds as i32;
+        }
+    };
+    let end_offsets = dfa.match_end_offsets(bytes);
+    let matched = !end_offsets.is_empty();
+
+    let mut matched_patterns = Vec::new();
+    for pat in &patterns {
+        if let Ok(single_dfa) = compile_dfa(std::slice::from_ref(pat), policy.limits.max_dfa_states, false) {
+            if single_dfa.contains_banned(bytes) {
+                matched_patterns.push(format!(
+                    "{{\"source\":{},\"is_regex\":{}}}",
+                    json_escape_str(&pat.source),
+                    pat.regex.is_some()
+                ));
+            }
+        }
+    }
+
+    let mut choreo_items = Vec::new();
+    for rule in &policy.require_prior {
+        let scope_str = match rule.scope {
+            crate::choreography::ChoreoScope::Output => "output",
+            crate::choreography::ChoreoScope::PromptAndOutput => "prompt_and_output",
+            crate::choreography::ChoreoScope::External => "external",
+        };
+        let prior_pats = normalize_policy(&rule.prior);
+        let prior_matched = if prior_pats.is_empty() {
+            false
+        } else {
+            compile_dfa(&prior_pats, policy.limits.max_dfa_states, false)
+                .map(|d| d.contains_banned(bytes))
+                .unwrap_or(false)
+        };
+        let block_pats = normalize_policy(&rule.block);
+        let block_matched = if block_pats.is_empty() {
+            false
+        } else {
+            compile_dfa(&block_pats, policy.limits.max_dfa_states, false)
+                .map(|d| d.contains_banned(bytes))
+                .unwrap_or(false)
+        };
+        choreo_items.push(format!(
+            "{{\"id\":{},\"scope\":{},\"prior_matched\":{},\"block_matched\":{}}}",
+            json_escape_str(&rule.id),
+            json_escape_str(scope_str),
+            prior_matched,
+            block_matched
+        ));
+    }
+
+    let offsets_str: Vec<String> = end_offsets.iter().map(|o| o.to_string()).collect();
+    let json = format!(
+        "{{\"matched\":{},\"match_end_offsets\":[{}],\"matched_patterns\":[{}],\"require_prior\":[{}]}}",
+        matched,
+        offsets_str.join(","),
+        matched_patterns.join(","),
+        choreo_items.join(","),
+    );
+    write_byte_buf(out_buf, json.into_bytes());
+    LgStatus::Ok as i32
+}
+
+/// Return total number of sparse prefix-penalty entries across all DFA states (base + choreo).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_guard_prefix_penalties_len(
+    handle: *const LgGuardHandle,
+    rule_idx: i32,
+) -> usize {
+    if handle.is_null() {
+        return 0;
+    }
+    let g = &(*handle).inner;
+    let table = if rule_idx < 0 {
+        &g.prefix_penalties
+    } else if let Some(rule) = g.choreo_rules.get(rule_idx as usize) {
+        &rule.block_prefix_penalties
+    } else {
+        return 0;
+    };
+    table.iter().map(|row| row.len()).sum()
+}
+
+/// Copy sparse prefix-penalty CSR arrays (`offsets[num_states+1]`, `tids[nnz]`, `ratios[nnz]`).
+#[no_mangle]
+pub unsafe extern "C" fn lg_rust_guard_prefix_penalties_copy(
+    handle: *const LgGuardHandle,
+    rule_idx: i32,
+    out_offsets: *mut i32,
+    out_tids: *mut i32,
+    out_ratios: *mut f32,
+) -> i32 {
+    if handle.is_null() || out_offsets.is_null() {
+        return LgStatus::ErrNull as i32;
+    }
+    let g = &(*handle).inner;
+    let table = if rule_idx < 0 {
+        &g.prefix_penalties
+    } else if let Some(rule) = g.choreo_rules.get(rule_idx as usize) {
+        &rule.block_prefix_penalties
+    } else {
+        return LgStatus::ErrCorruptBounds as i32;
+    };
+    let s = table.len();
+    let offsets = slice::from_raw_parts_mut(out_offsets, s + 1);
+    let total: usize = table.iter().map(|r| r.len()).sum();
+    if total > 0 && (out_tids.is_null() || out_ratios.is_null()) {
+        return LgStatus::ErrNull as i32;
+    }
+    let tids = if total > 0 {
+        slice::from_raw_parts_mut(out_tids, total)
+    } else {
+        &mut []
+    };
+    let ratios = if total > 0 {
+        slice::from_raw_parts_mut(out_ratios, total)
+    } else {
+        &mut []
+    };
+    let mut cur = 0usize;
+    for (q, row) in table.iter().enumerate() {
+        offsets[q] = cur as i32;
+        for &(tid, ratio) in row {
+            tids[cur] = tid as i32;
+            ratios[cur] = ratio;
+            cur += 1;
+        }
+    }
+    offsets[s] = cur as i32;
+    LgStatus::Ok as i32
 }

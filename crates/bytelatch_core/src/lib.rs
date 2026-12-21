@@ -18,6 +18,7 @@ pub mod ffi;
 pub mod gguf;
 pub mod lgb;
 pub mod policy;
+pub mod regex;
 pub mod telemetry;
 
 pub use choreography::{
@@ -450,5 +451,27 @@ block:
         // Multi-byte prefixes "ab" (2/4 -> 8.0) and "abc" (3/4 -> 7.0) -> smoothly decreasing!
         assert!((logits[2] - 8.0).abs() < 1e-4, "got {}", logits[2]);
         assert!((logits[3] - 7.0).abs() < 1e-4, "got {}", logits[3]);
+    }
+
+    #[test]
+    fn test_regex_patterns_and_word_boundary_both() {
+        let yml = r#"
+version: "0.5"
+block:
+  words: ["rm"]
+  patterns:
+    - "sk-[a-z0-9]{4}"
+  case_sensitive: false
+  word_boundary: both
+"#;
+        let pol = parse_policy(yml, None).unwrap();
+        let pats = normalize_policy(&pol.block);
+        let dfa = compile_dfa(&pats, pol.limits.max_dfa_states, true).unwrap();
+
+        assert!(dfa.contains_banned(b"run rm -rf"));
+        assert!(!dfa.contains_banned(b"run rmdir"));
+        assert!(!dfa.contains_banned(b"run form "));
+        assert!(dfa.contains_banned(b"key=sk-ab12!"));
+        assert!(!dfa.contains_banned(b"key=sk-ab123"));
     }
 }

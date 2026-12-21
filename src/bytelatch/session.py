@@ -46,6 +46,7 @@ class GuardSession:
             guard.new_choreo_state() for _ in range(num_streams)
         ]
         self._device_guards: dict[str, DeviceGuard] = {}
+        self._gpu_entropy: dict[str, tuple[Any, ...]] = {}
         if telemetry or telemetry_file_path is not None:
             self.enable_telemetry(
                 file_path=telemetry_file_path, interval_ms=telemetry_interval_ms
@@ -224,12 +225,21 @@ class GuardSession:
                 self._cursors[i] = 0
                 self._entropy_states[i].reset()
                 self.guard.reset_choreo_state(self._choreo_states[i], keep_latches=keep_latches)
+            for ent_bufs in self._gpu_entropy.values():
+                ent_bufs[1].zero_()
+                ent_bufs[2].zero_()
+                ent_bufs[3].zero_()
             if self.semantic_hook is not None and not keep_latches:
                 self.semantic_hook.reset()
         else:
             self._states[stream_idx] = self.guard.start_text
             self._cursors[stream_idx] = 0
             self._entropy_states[stream_idx].reset()
+            for ent_bufs in self._gpu_entropy.values():
+                if stream_idx < int(ent_bufs[1].shape[0]):
+                    ent_bufs[1][stream_idx] = 0
+                    ent_bufs[2][stream_idx] = 0
+                    ent_bufs[3][stream_idx] = 0
             self.guard.reset_choreo_state(
                 self._choreo_states[stream_idx], keep_latches=keep_latches
             )
@@ -300,6 +310,25 @@ class GuardSession:
                 self._choreo_states[stream_idx], arr, is_prompt=False
             )
         return q
+
+    def _get_gpu_entropy_buffers(self, device: torch.device) -> tuple[Any, ...]:
+        import torch
+
+        key = str(device)
+        bufs = self._gpu_entropy.get(key)
+        m = max(1, self._num_streams)
+        if bufs is None or int(bufs[1].shape[0]) < m:
+            bufs = (
+                torch.zeros((m, self.guard.entropy_window), dtype=torch.float32, device=device),
+                torch.zeros(m, dtype=torch.int32, device=device),
+                torch.zeros(m, dtype=torch.int32, device=device),
+                torch.zeros(m, dtype=torch.int32, device=device),
+                torch.zeros(m, dtype=torch.float32, device=device),
+                torch.zeros((1,), dtype=torch.int64, device=device),
+                torch.ones(m, dtype=torch.bool, device=device),
+            )
+            self._gpu_entropy[key] = bufs
+        return bufs
 
     def _get_device_guard(self, device: torch.device) -> DeviceGuard:
         key = str(device)
@@ -384,22 +413,103 @@ class GuardSession:
             raise ValueError(f"Expected 1D or 2D logits tensor, got shape {tuple(logits.shape)}")
 
         b = int(logits_2d.shape[0])
-        indices = range(b) if stream_indices is None else stream_indices
+        indices = list(range(b)) if stream_indices is None else [int(i) for i in stream_indices]
+        sem_force = (
+            self.semantic_hook is not None
+            and self.semantic_hook.force_eos
+            and self.semantic_hook.triggered
+            and self.guard.eos_token_id >= 0
+        )
+
+        # Zero-copy CPU torch.Tensor -> Rust native engine!
+        if logits_2d.device.type == "cpu" and logits_2d.dtype == torch.float32 and logits_2d.is_contiguous():
+            self.apply(logits_2d.numpy(), stream_indices=indices)
+            return logits
+
+        if sem_force and self.guard.eos_token_id < int(logits_2d.shape[1]):
+            logits_2d.fill_(float("-inf"))
+            logits_2d[:, self.guard.eos_token_id] = 0.0
+            return logits
+
+        # GPU VRAM tensor -> zero-sync Triton kernels!
+        dg = self._get_device_guard(logits_2d.device)
         row_states_np = np.fromiter(
             (self._states[i] if i >= 0 else -1 for i in indices),
             dtype=np.int32,
             count=b,
         )
-
-        # Zero-copy CPU torch.Tensor -> Rust native engine!
-        if logits_2d.device.type == "cpu" and logits_2d.dtype == torch.float32 and logits_2d.is_contiguous():
-            self.guard.apply_dense_batch(row_states_np, logits_2d.numpy())
-            return logits
-
-        # GPU VRAM tensor -> zero-sync Triton kernels!
-        dg = self._get_device_guard(logits_2d.device)
         row_states_t = torch.from_numpy(row_states_np).to(logits_2d.device, non_blocking=True)
         from bytelatch.runtime import triton_kernels
 
         triton_kernels.apply_ban_mask(logits_2d, row_states_t, dg)
+        if dg.soft_penalty > 0.0:
+            triton_kernels.apply_soft_penalty(
+                logits_2d,
+                row_states_t,
+                dg.soft_penalty,
+                dg.prefix_pen_offsets,
+                dg.prefix_pen_tids,
+                dg.prefix_pen_ratios,
+                dg.vocab_size,
+                dg.num_states,
+            )
+
+        if dg.choreo_rules:
+            row_latches_np = np.fromiter(
+                (int(self._choreo_states[i].latches) if i >= 0 else 0 for i in indices),
+                dtype=np.int32,
+                count=b,
+            )
+            row_latches_t = torch.from_numpy(row_latches_np).to(logits_2d.device, non_blocking=True)
+            for r_idx, rule in enumerate(dg.choreo_rules):
+                row_b_np = np.fromiter(
+                    (int(self._choreo_states[i].block_states[r_idx]) if i >= 0 else -1 for i in indices),
+                    dtype=np.int32,
+                    count=b,
+                )
+                row_b_t = torch.from_numpy(row_b_np).to(logits_2d.device, non_blocking=True)
+                triton_kernels.apply_choreo_rule_mask(
+                    logits_2d,
+                    row_b_t,
+                    row_latches_t,
+                    r_idx,
+                    rule.block_ban_bits,
+                    dg.vocab_size,
+                    rule.block_num_states,
+                )
+                if dg.soft_penalty > 0.0:
+                    triton_kernels.apply_soft_penalty(
+                        logits_2d,
+                        row_b_t,
+                        dg.soft_penalty,
+                        rule.block_prefix_pen_offsets,
+                        rule.block_prefix_pen_tids,
+                        rule.block_prefix_pen_ratios,
+                        dg.vocab_size,
+                        rule.block_num_states,
+                        row_latches=row_latches_t,
+                        rule_idx=r_idx,
+                    )
+
+        if dg.entropy_enabled:
+            ent_ring, ent_head, ent_cnt, ent_seen, ent_last, ent_trips, ent_en = (
+                self._get_gpu_entropy_buffers(logits_2d.device)
+            )
+            idx_map_t = torch.tensor(
+                [i if i >= 0 else 0 for i in indices], dtype=torch.int64, device=logits_2d.device
+            )
+            local_pos_t = torch.zeros(b, dtype=torch.int32, device=logits_2d.device)
+            triton_kernels.apply_entropy_circuit_breaker(
+                logits_2d,
+                idx_map_t,
+                local_pos_t,
+                ent_en,
+                ent_ring,
+                ent_head,
+                ent_cnt,
+                ent_seen,
+                ent_last,
+                ent_trips,
+                dg,
+            )
         return logits

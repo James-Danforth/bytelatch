@@ -66,4 +66,4 @@ class ByteLatchHFProcessor:
                 else:
                     self.session.sync_output_ids(row_gen, stream_idx=b)
                 self._prev_last_tokens[b] = int(row_gen[gen_len - 1])
-        return self.session.apply(scores)  # type: ignore[return-value]
+        return self.session.apply(scores)

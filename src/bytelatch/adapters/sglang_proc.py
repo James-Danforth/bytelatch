@@ -6,9 +6,8 @@ import os
 from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
-
-from bytelatch._rust import DeviceGuard, RustGuard
+from bytelatch._rust import RustGuard
+from bytelatch.session import GuardSession
 from bytelatch.vocab import extract_tokenizer_csr
 
 if TYPE_CHECKING:
@@ -31,31 +30,26 @@ except ImportError:
 
 
 class _WorkerCache:
-    def __init__(self, rust_guard: RustGuard, device_guard: DeviceGuard, max_reqs: int = 4096) -> None:
+    def __init__(self, rust_guard: RustGuard, max_reqs: int = 4096) -> None:
         self.rust_guard = rust_guard
-        self.device_guard = device_guard
         self.max_reqs = max_reqs
-        self._reqs: OrderedDict[Any, tuple[int, int]] = OrderedDict()
+        self._sessions: OrderedDict[Any, GuardSession] = OrderedDict()
 
-    def advance_req(self, req_key: Any, output_ids: Any) -> int:
-        cur_len = len(output_ids)
-        entry = self._reqs.get(req_key)
-        if entry is None:
-            state, cursor = self.rust_guard.start_text, 0
+    def get_session(self, req_key: Any, output_ids: Any, unlocked_rules: list[str] | None) -> GuardSession:
+        sess = self._sessions.get(req_key)
+        if sess is None:
+            sess = GuardSession(self.rust_guard, num_streams=1)
         else:
-            state, cursor = entry
-            self._reqs.move_to_end(req_key)
-            if cur_len < cursor:
-                state, cursor = self.rust_guard.start_text, 0
-        if cur_len > cursor:
-            state = self.rust_guard.accept_tokens(
-                state, np.asarray(output_ids[cursor:cur_len], dtype=np.int32).ravel()
-            )
-            cursor = cur_len
-        self._reqs[req_key] = (state, cursor)
-        while len(self._reqs) > self.max_reqs:
-            self._reqs.popitem(last=False)
-        return state
+            self._sessions.move_to_end(req_key)
+        if unlocked_rules:
+            for rid in unlocked_rules:
+                sess.unlock_rule(rid, stream_idx=0)
+        sess.sync_output_ids(output_ids, stream_idx=0)
+        self._sessions[req_key] = sess
+        while len(self._sessions) > self.max_reqs:
+            _, evicted = self._sessions.popitem(last=False)
+            evicted.close()
+        return sess
 
 
 _CACHE: dict[tuple[str, str, int], _WorkerCache] = {}
@@ -68,7 +62,8 @@ def _resolve_cache(
     device: torch.device,
     vocab_size: int,
 ) -> _WorkerCache | None:
-    key = (lgb_path or policy_path or os.environ.get("BYTELATCH_POLICY", ""), str(device), vocab_size)
+    pol_key = str(lgb_path or policy_path or os.environ.get("BYTELATCH_POLICY", ""))
+    key = (pol_key, str(device), vocab_size)
     if key in _CACHE:
         return _CACHE[key]
     if lgb_path:
@@ -85,7 +80,7 @@ def _resolve_cache(
         tok = AutoTokenizer.from_pretrained(tok_src)
         off, tb, v_sz, eos_id = extract_tokenizer_csr(tok, vocab_size=vocab_size)
         rg = RustGuard.from_yaml_and_vocab(pol, off, tb, vocab_size=v_sz, eos_token_id=eos_id)
-    entry = _WorkerCache(rg, rg.to_device(device))
+    entry = _WorkerCache(rg)
     _CACHE[key] = entry
     return entry
 
@@ -103,8 +98,6 @@ class ByteLatchSGLangProcessor(_SGLangBase):
         self.tokenizer_id = tokenizer_id
 
     def __call__(self, logits: torch.Tensor, custom_param_list: list[dict[str, Any]]) -> torch.Tensor:
-        import torch
-
         b = int(logits.shape[0])
         if b == 0:
             return logits
@@ -112,24 +105,14 @@ class ByteLatchSGLangProcessor(_SGLangBase):
         if cache is None:
             return logits
 
-        row_states_np = np.full(b, -1, dtype=np.int32)
-        any_active = False
         for i, params in enumerate(custom_param_list[:b]):
             if params.get("bytelatch_enabled", True) is False and cache.rust_guard.allow_opt_out:
                 continue
             req = params.get("__req__")
             output_ids = getattr(req, "output_ids", ()) if req is not None else ()
             req_key = getattr(req, "rid", id(req)) if req is not None else i
-            row_states_np[i] = cache.advance_req(req_key, output_ids)
-            any_active = True
+            unlocked = params.get("bytelatch_unlocked_rules")
+            sess = cache.get_session(req_key, output_ids, unlocked)
+            sess.apply(logits[i : i + 1])
 
-        if not any_active:
-            return logits
-        if logits.device.type == "cpu" and logits.dtype == torch.float32 and logits.is_contiguous():
-            cache.rust_guard.apply_dense_batch(row_states_np, logits.numpy())
-            return logits
-
-        from bytelatch.runtime import triton_kernels
-
-        row_states_t = torch.from_numpy(row_states_np).to(logits.device, non_blocking=True)
-        return triton_kernels.apply_ban_mask(logits, row_states_t, cache.device_guard)
+        return logits

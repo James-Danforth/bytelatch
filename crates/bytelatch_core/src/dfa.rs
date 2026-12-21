@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::policy::{BlockRules, WordBoundary};
+use crate::regex::{emit_regex_nfa, parse_regex, RegexAst};
 
 const C_BOUNDARY: usize = 0;
 const C_WORD: usize = 1;
@@ -29,7 +30,9 @@ pub enum Element {
 pub struct PatternSpec {
     pub source: String,
     pub elements: Vec<Element>,
+    pub regex: Option<RegexAst>,
     pub left_boundary: bool,
+    pub right_boundary: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -93,8 +96,15 @@ fn char_to_alt(ch: char, case_sensitive: bool) -> Element {
 }
 
 pub fn normalize_policy(block: &BlockRules) -> Vec<PatternSpec> {
-    let left_boundary = block.word_boundary == WordBoundary::Left;
-    let mut out: Vec<PatternSpec> = Vec::with_capacity(block.words.len());
+    let left_boundary = matches!(
+        block.word_boundary,
+        WordBoundary::Left | WordBoundary::Both
+    );
+    let right_boundary = matches!(
+        block.word_boundary,
+        WordBoundary::Right | WordBoundary::Both
+    );
+    let mut out: Vec<PatternSpec> = Vec::with_capacity(block.words.len() + block.patterns.len());
     let mut seen: HashMap<Vec<Element>, usize> = HashMap::new();
 
     for word in &block.words {
@@ -131,7 +141,21 @@ pub fn normalize_policy(block: &BlockRules) -> Vec<PatternSpec> {
             out.push(PatternSpec {
                 source: word.clone(),
                 elements,
+                regex: None,
                 left_boundary,
+                right_boundary,
+            });
+        }
+    }
+
+    for pat in &block.patterns {
+        if let Ok(ast) = parse_regex(pat, block.case_sensitive) {
+            out.push(PatternSpec {
+                source: pat.clone(),
+                elements: Vec::new(),
+                regex: Some(ast),
+                left_boundary,
+                right_boundary,
             });
         }
     }
@@ -146,8 +170,11 @@ fn ws_byte_seqs() -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn build_nfa(patterns: &[PatternSpec]) -> (Vec<BTreeMap<u8, BTreeSet<usize>>>, Vec<bool>) {
+fn build_nfa(
+    patterns: &[PatternSpec],
+) -> (Vec<BTreeMap<u8, BTreeSet<usize>>>, Vec<Vec<usize>>, Vec<bool>) {
     let mut edges: Vec<BTreeMap<u8, BTreeSet<usize>>> = vec![BTreeMap::new(), BTreeMap::new()];
+    let mut eps: Vec<Vec<usize>> = vec![Vec::new(), Vec::new()];
     let mut is_final: Vec<bool> = vec![false, false];
 
     for b in 0u8..=255 {
@@ -158,14 +185,19 @@ fn build_nfa(patterns: &[PatternSpec]) -> (Vec<BTreeMap<u8, BTreeSet<usize>>>, V
 
     let ws_seqs = ws_byte_seqs();
 
-    let alloc = |edges: &mut Vec<BTreeMap<u8, BTreeSet<usize>>>, is_final: &mut Vec<bool>| -> usize {
+    let alloc = |edges: &mut Vec<BTreeMap<u8, BTreeSet<usize>>>,
+                 eps: &mut Vec<Vec<usize>>,
+                 is_final: &mut Vec<bool>|
+     -> usize {
         let id = edges.len();
         edges.push(BTreeMap::new());
+        eps.push(Vec::new());
         is_final.push(false);
         id
     };
 
     let add_byte_trie = |edges: &mut Vec<BTreeMap<u8, BTreeSet<usize>>>,
+                         eps: &mut Vec<Vec<usize>>,
                          is_final: &mut Vec<bool>,
                          sources: &[usize],
                          dst: usize,
@@ -178,7 +210,7 @@ fn build_nfa(patterns: &[PatternSpec]) -> (Vec<BTreeMap<u8, BTreeSet<usize>>>, V
             for k in 1..seq.len() {
                 let pref = seq[..k].to_vec();
                 if !prefix_nodes.contains_key(&pref) {
-                    let nid = alloc(edges, is_final);
+                    let nid = alloc(edges, eps, is_final);
                     prefix_nodes.insert(pref, nid);
                 }
             }
@@ -203,39 +235,76 @@ fn build_nfa(patterns: &[PatternSpec]) -> (Vec<BTreeMap<u8, BTreeSet<usize>>>, V
     };
 
     for pat in patterns {
-        let mut chain: Vec<usize> = Vec::with_capacity(pat.elements.len());
-        for _ in 0..pat.elements.len() {
-            chain.push(alloc(&mut edges, &mut is_final));
-        }
-        let final_node = *chain.last().unwrap();
-        is_final[final_node] = true;
-
         let entry_sources: &[usize] = if pat.left_boundary {
             &[C_BOUNDARY]
         } else {
             &[C_BOUNDARY, C_WORD]
         };
 
-        for (idx, elem) in pat.elements.iter().enumerate() {
-            let dst = chain[idx];
-            let srcs: &[usize] = if idx == 0 {
-                entry_sources
-            } else {
-                &chain[idx - 1..idx]
-            };
-            match elem {
-                Element::CharAlt(alts) => {
-                    add_byte_trie(&mut edges, &mut is_final, srcs, dst, alts);
+        let pre_final = if let Some(ref ast) = pat.regex {
+            let re_entry = alloc(&mut edges, &mut eps, &mut is_final);
+            let re_exit = alloc(&mut edges, &mut eps, &mut is_final);
+            for &src in entry_sources {
+                eps[src].push(re_entry);
+            }
+            emit_regex_nfa(ast, re_entry, re_exit, &mut edges, &mut eps);
+            let prev_len = edges.len();
+            is_final.resize(prev_len, false);
+            re_exit
+        } else {
+            let mut chain: Vec<usize> = Vec::with_capacity(pat.elements.len());
+            for _ in 0..pat.elements.len() {
+                chain.push(alloc(&mut edges, &mut eps, &mut is_final));
+            }
+            for (idx, elem) in pat.elements.iter().enumerate() {
+                let dst = chain[idx];
+                let srcs: &[usize] = if idx == 0 {
+                    entry_sources
+                } else {
+                    &chain[idx - 1..idx]
+                };
+                match elem {
+                    Element::CharAlt(alts) => {
+                        add_byte_trie(&mut edges, &mut eps, &mut is_final, srcs, dst, alts);
+                    }
+                    Element::WsRun => {
+                        add_byte_trie(&mut edges, &mut eps, &mut is_final, srcs, dst, &ws_seqs);
+                        add_byte_trie(&mut edges, &mut eps, &mut is_final, &[dst], dst, &ws_seqs);
+                    }
                 }
-                Element::WsRun => {
-                    add_byte_trie(&mut edges, &mut is_final, srcs, dst, &ws_seqs);
-                    add_byte_trie(&mut edges, &mut is_final, &[dst], dst, &ws_seqs);
+            }
+            *chain.last().unwrap()
+        };
+
+        if pat.right_boundary {
+            let final_node = alloc(&mut edges, &mut eps, &mut is_final);
+            is_final[final_node] = true;
+            for b in 0u8..=255 {
+                if !is_word_byte(b) {
+                    edges[pre_final].entry(b).or_default().insert(final_node);
+                }
+            }
+        } else {
+            is_final[pre_final] = true;
+        }
+    }
+
+    (edges, eps, is_final)
+}
+
+fn eps_closure(seed: &[usize], eps: &[Vec<usize>]) -> Vec<usize> {
+    let mut visited: BTreeSet<usize> = seed.iter().copied().collect();
+    let mut stack: Vec<usize> = seed.to_vec();
+    while let Some(u) = stack.pop() {
+        if let Some(targets) = eps.get(u) {
+            for &v in targets {
+                if visited.insert(v) {
+                    stack.push(v);
                 }
             }
         }
     }
-
-    (edges, is_final)
+    visited.into_iter().collect()
 }
 
 /// Partition 0..255 into equivalence classes with identical NFA transitions.
@@ -372,7 +441,7 @@ pub fn compile_dfa(
         });
     }
 
-    let (edges, is_final) = build_nfa(patterns);
+    let (edges, eps, is_final) = build_nfa(patterns);
     let (byte_to_class, class_rep) = compute_byte_classes(&edges);
     let num_classes = class_rep.len();
 
@@ -410,7 +479,7 @@ pub fn compile_dfa(
     };
 
     let start_text = register(
-        vec![C_BOUNDARY],
+        eps_closure(&[C_BOUNDARY], &eps),
         &mut state_map,
         &mut state_sets,
         &mut class_delta,
@@ -418,7 +487,7 @@ pub fn compile_dfa(
         &mut queue,
     )?;
     let start_mid = register(
-        vec![C_WORD],
+        eps_closure(&[C_WORD], &eps),
         &mut state_map,
         &mut state_sets,
         &mut class_delta,
@@ -438,7 +507,8 @@ pub fn compile_dfa(
                     }
                 }
             }
-            let target_vec: Vec<usize> = next_buf.iter().copied().collect();
+            let raw_targets: Vec<usize> = next_buf.iter().copied().collect();
+            let target_vec = eps_closure(&raw_targets, &eps);
             let tid = register(
                 target_vec,
                 &mut state_map,

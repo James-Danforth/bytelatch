@@ -127,6 +127,7 @@ class EmbeddingSemanticScorer:
             norms = np.where(norms > 1e-12, norms, 1.0)
             self._target_vecs = raw / norms
             self._cached_key = key
+        assert self._target_vecs is not None
         return self._target_vecs
 
     def score(self, chunk: str, targets: Sequence[str]) -> tuple[float, str]:
