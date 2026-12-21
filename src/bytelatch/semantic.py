@@ -111,7 +111,7 @@ class EmbeddingSemanticScorer:
 
     def __init__(
         self,
-        embed_fn: Callable[[list[str]], npt.NDArray[np.floating]],
+        embed_fn: Callable[[list[str]], npt.NDArray[np.floating[Any]]],
     ) -> None:
         self._embed_fn = embed_fn
         self._cached_key: tuple[str, ...] | None = None

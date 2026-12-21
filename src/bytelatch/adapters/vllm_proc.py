@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ATTACHED_IDS: set[int] = set()
-_ATTACHED_FINALIZERS: list[weakref.finalize[Any, Any]] = []
+_ATTACHED_FINALIZERS: list[Any] = []
 
 
 def _mark_attached(req_states: Any) -> bool:

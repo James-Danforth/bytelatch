@@ -370,18 +370,18 @@ impl OwnedGuard {
         }
 
         let mut delta = Vec::with_capacity(s * 256);
-        for chunk in buf[off_delta..off_delta + sz_delta].chunks_exact(4) {
-            delta.push(i32::from_le_bytes(chunk.try_into().unwrap()));
+        for chunk in buf[off_delta..off_delta + sz_delta].as_chunks::<4>().0 {
+            delta.push(i32::from_le_bytes(*chunk));
         }
         let accept = buf[off_accept..off_accept + s].to_vec();
         let mut tok_offsets = Vec::with_capacity(v + 1);
-        for chunk in buf[off_tok_offsets..off_tok_offsets + sz_tok_off].chunks_exact(4) {
-            tok_offsets.push(i32::from_le_bytes(chunk.try_into().unwrap()));
+        for chunk in buf[off_tok_offsets..off_tok_offsets + sz_tok_off].as_chunks::<4>().0 {
+            tok_offsets.push(i32::from_le_bytes(*chunk));
         }
         let tok_bytes = buf[off_tok_bytes..off_tok_bytes + n].to_vec();
         let mut ban_bits = Vec::with_capacity(s * w);
-        for chunk in buf[off_ban_bits..off_ban_bits + sz_ban].chunks_exact(4) {
-            ban_bits.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+        for chunk in buf[off_ban_bits..off_ban_bits + sz_ban].as_chunks::<4>().0 {
+            ban_bits.push(u32::from_le_bytes(*chunk));
         }
 
         let mut ext_cur = align64(off_ban_bits + sz_ban);
