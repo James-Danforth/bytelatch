@@ -139,6 +139,8 @@ if HAS_TRITON:
         row_states_ptr,
         ban_bits_ptr,
         ban_bits_stride,
+        ban_count_ptr,
+        COUNT_BANS: tl.constexpr,
         vocab_size,
         num_words,
         num_states,
@@ -166,11 +168,16 @@ if HAS_TRITON:
         is_banned = tl.reshape(is_banned, (BLOCK_SIZE,))
 
         col_offs = block_id * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = is_banned & (col_offs < vocab_size)
         row_logits_ptr = logits_ptr + row * tl.full((), logits_stride, dtype=tl.int64)
+        if COUNT_BANS:
+            cur = tl.load(row_logits_ptr + col_offs, mask=mask, other=-float("inf"))
+            if tl.max(cur > -float("inf"), axis=0) != 0:
+                tl.atomic_add(ban_count_ptr, 1)
         tl.store(
             row_logits_ptr + col_offs,
             -float("inf"),
-            mask=is_banned & (col_offs < vocab_size),
+            mask=mask,
         )
 
     @triton.jit  # type: ignore[untyped-decorator]
@@ -429,6 +436,8 @@ def apply_ban_mask(
     logits: torch.Tensor,
     row_states: torch.Tensor,
     guard: DeviceGuard,
+    *,
+    ban_count: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mask banned completing token logits to -inf in-place on GPU with dead-end fallback."""
     _require_triton()
@@ -442,12 +451,16 @@ def apply_ban_mask(
 
     block_size = 4096
     grid = (num_rows, triton.cdiv(vocab_size, block_size))
+    count_bans = ban_count is not None
+    ban_count_arg = ban_count if ban_count is not None else guard.dead_end_count
     _apply_ban_bitmask_kernel[grid](
         logits,
         logits.stride(0),
         row_states,
         guard.ban_bits,
         guard.ban_bits.stride(0),
+        ban_count_arg,
+        count_bans,
         vocab_size,
         guard.num_words,
         guard.num_states,
@@ -588,6 +601,8 @@ if HAS_TRITON:
         prior_delta_ptr,
         prior_accept_ptr,
         block_delta_ptr,
+        unlock_count_ptr,
+        COUNT_UNLOCKS: tl.constexpr,
         rule_bit_mask,
         rule_scope,
         vocab_size,
@@ -656,6 +671,8 @@ if HAS_TRITON:
 
         if unlocked:
             tl.store(slot_latches_ptr + slot, latch | rule_bit_mask)
+            if COUNT_UNLOCKS:
+                tl.atomic_add(unlock_count_ptr, 1)
         tl.store(slot_prior_state_ptr + slot, qp)
         tl.store(slot_block_state_ptr + slot, qb)
 
@@ -672,6 +689,8 @@ def advance_choreo_rule(
     all_token_ids: torch.Tensor,
     prompt_len: torch.Tensor,
     total_len: torch.Tensor,
+    *,
+    unlock_count: torch.Tensor | None = None,
 ) -> None:
     """Advance a single v0.3 `require_prior` rule across active requests on GPU."""
     _require_triton()
@@ -679,6 +698,8 @@ def advance_choreo_rule(
     if num_reqs == 0:
         return
     rule = guard.choreo_rules[rule_idx]
+    count_unlocks = unlock_count is not None
+    unlock_count_arg = unlock_count if unlock_count is not None else guard.dead_end_count
     _advance_choreo_rule_kernel[(num_reqs,)](
         slot_prior_state,
         slot_block_state,
@@ -695,6 +716,8 @@ def advance_choreo_rule(
         rule.prior_delta,
         rule.prior_accept,
         rule.block_delta,
+        unlock_count_arg,
+        count_unlocks,
         1 << int(rule_idx),
         int(rule.scope),
         guard.vocab_size,

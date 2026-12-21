@@ -26,7 +26,8 @@ bytelatch packs
 bytelatch init --spec tools.json -o guard.yml --log-only
 bytelatch calibrate agent_logs.jsonl --guard guard.yml
 bytelatch check guard.yml
-bytelatch explain guard.yml --text "DROP TABLE users"
+bytelatch explain guard.yml --text "DROP TABLE users" --json
+bytelatch compile guard.yml --tokenizer meta-llama/Llama-3.2-1B-Instruct -o guard.lgb
 ```
 
 ---
@@ -42,7 +43,9 @@ bytelatch explain guard.yml --text "DROP TABLE users"
   - **Context-Gated `conditionals`:** Block patterns like `rm -rf` or `DROP TABLE` *only* inside `<tool_call>` / `run_shell` blocks while letting the model explain them safely in normal prose.
   - **Curated Protection Packs (`packs:` + `exclude:`):** 5 air-gapped, ~50-pattern packs (`secrets`, `shell_destructive`, `sql_destructive`, `ssrf_internal`, `sensitive_paths`) that expand at compile time with zero runtime overhead and per-item `exclude:` opt-outs.
   - **`log_only` Mode & Per-Rule Recovery Actions:** Roll out policies safely with global `mode: log_only` (or runtime `GuardSession(..., log_only=True)`) and per-rule `action: mask | force_eos | log_only`.
-  - **Onboarding CLI (`bytelatch init`, `bytelatch calibrate`, `bytelatch packs`):** Scaffold `guard.yml` dependent latches + conditionals directly from MCP, OpenAI, or OpenAPI tool specs, and calibrate `entropy.max_token_entropy` from agent logs (OpenAI logprobs, token entropies, or labeled Youden's J separation).
+  - **Bounded Regex (`patterns:`) & Full Word Boundaries (`word_boundary: none | left | right | both`):** Compile linear-time Thompson-NFA regular expressions (e.g., `sk-[a-zA-Z0-9]{20,}`, `AKIA[0-9A-Z]{16}`) directly into the minimized byte DFA with zero backtracking, and eliminate short-word false positives (`rm` vs `rmdir`) via `word_boundary: both`.
+  - **Cross-Backend Parity (CPU, GPU Triton, vLLM, SGLang, C99 `llama.cpp`):** `soft_penalty`, `require_prior`, `entropy`, `log_only`, and zero-sync telemetry (with `policy_sha256_16`, `trace_id`, and `tenant_id` audit metadata) work identically across runtimes.
+  - **Onboarding CLI (`bytelatch init`, `bytelatch calibrate`, `bytelatch packs`, `bytelatch explain --tokenizer --json`, `bytelatch compile --tokenizer`):** Scaffold `guard.yml` dependent latches + conditionals directly from MCP, OpenAI, or OpenAPI tool specs, and calibrate `entropy.max_token_entropy` from agent logs (OpenAI logprobs, token entropies, or labeled Youden's J separation).
 - **Rust-First & Zero-CVE Core:** Policy parsing (`yaml-rust2`), DFA minimization, streaming GGUF header parsing, parallel `rayon` bitmask compilation, `.lgb` v1 serialization, and logit masking all execute natively in `crates/bytelatch_core` (plus header-only C99 `csrc/include/bytelatch.h` for pure C/C++ `llama.cpp`).
 
 ---
@@ -72,10 +75,11 @@ soft_penalty: 4.0              # optional anti-garbling prefix-depth penalty (0.
 block:
   packs: ["secrets"]           # built-in 50-pattern packs (inspect via `bytelatch packs`)
   words: ["password"]
+  patterns: ["sk-[a-zA-Z0-9]{20,}"]  # optional bounded regex patterns (zero-backtracking DFA)
   exclude: ["AKIA"]            # opt out of specific pack entries
   case_sensitive: false
   normalize_whitespace: true
-  word_boundary: left
+  word_boundary: both          # none | left | right | both
   action: mask                 # mask | force_eos | log_only
 
 conditionals:

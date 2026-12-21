@@ -13,17 +13,37 @@ use std::time::Instant;
 
 use bytelatch_core::{
     compile_dfa, compile_guard_rust, extract_vocab_from_gguf, load_policy, normalize_policy,
+    ChoreoScope,
 };
 
 fn usage() -> ! {
     eprintln!(
-        "bytelatch 0.1.0 (native Rust CLI)\n\n\
+        "bytelatch {} (native Rust CLI)\n\n\
          USAGE:\n\
            bytelatch check <guard.yml>\n\
            bytelatch compile <guard.yml> --gguf <model.gguf> [-o <guard.lgb>]\n\
-           bytelatch explain <guard.yml> --text <string>"
+           bytelatch explain <guard.yml> --text <string> [--json]",
+        env!("CARGO_PKG_VERSION")
     );
     process::exit(2);
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn main() {
@@ -131,11 +151,29 @@ fn main() {
             );
         }
         "explain" => {
-            if args.len() < 4 || args[2] != "--text" {
+            if args.len() < 4 {
                 usage();
             }
             let pol_path = PathBuf::from(&args[1]);
-            let text = &args[3];
+            let mut text: Option<String> = None;
+            let mut as_json = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--text" if i + 1 < args.len() => {
+                        text = Some(args[i + 1].clone());
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    _ => usage(),
+                }
+            }
+            let Some(text) = text else {
+                usage();
+            };
             let policy = load_policy(&pol_path).unwrap_or_else(|e| {
                 eprintln!("error: {e}");
                 process::exit(1);
@@ -147,13 +185,88 @@ fn main() {
                     process::exit(1);
                 },
             );
-            let hits = dfa.match_end_offsets(text.as_bytes());
-            if hits.is_empty() {
-                println!("NO MATCH");
-            } else {
-                for off in hits {
-                    println!("MATCH at byte {off}");
+            let bytes = text.as_bytes();
+            let hits = dfa.match_end_offsets(bytes);
+            let matched = !hits.is_empty();
+
+            let mut matched_pats: Vec<(&str, bool)> = Vec::new();
+            for pat in &patterns {
+                if let Ok(single) =
+                    compile_dfa(std::slice::from_ref(pat), policy.limits.max_dfa_states, false)
+                {
+                    if single.contains_banned(bytes) {
+                        matched_pats.push((pat.source.as_str(), pat.regex.is_some()));
+                    }
                 }
+            }
+
+            let mut choreo_results: Vec<(&str, &str, bool, bool)> = Vec::new();
+            for rule in &policy.require_prior {
+                let scope_str = match rule.scope {
+                    ChoreoScope::Output => "output",
+                    ChoreoScope::PromptAndOutput => "prompt_and_output",
+                    ChoreoScope::External => "external",
+                };
+                let prior_pats = normalize_policy(&rule.prior);
+                let prior_m = if prior_pats.is_empty() {
+                    false
+                } else {
+                    compile_dfa(&prior_pats, policy.limits.max_dfa_states, false)
+                        .map(|d| d.contains_banned(bytes))
+                        .unwrap_or(false)
+                };
+                let block_pats = normalize_policy(&rule.block);
+                let block_m = if block_pats.is_empty() {
+                    false
+                } else {
+                    compile_dfa(&block_pats, policy.limits.max_dfa_states, false)
+                        .map(|d| d.contains_banned(bytes))
+                        .unwrap_or(false)
+                };
+                choreo_results.push((rule.id.as_str(), scope_str, prior_m, block_m));
+            }
+
+            if as_json {
+                let offs: Vec<String> = hits.iter().map(|o| o.to_string()).collect();
+                let mp: Vec<String> = matched_pats
+                    .iter()
+                    .map(|(src, is_re)| {
+                        format!("{{\"source\":{},\"is_regex\":{is_re}}}", json_escape(src))
+                    })
+                    .collect();
+                let cr: Vec<String> = choreo_results
+                    .iter()
+                    .map(|(id, sc, pm, bm)| {
+                        format!(
+                            "{{\"id\":{},\"scope\":{},\"prior_matched\":{pm},\"block_matched\":{bm}}}",
+                            json_escape(id),
+                            json_escape(sc)
+                        )
+                    })
+                    .collect();
+                println!(
+                    "{{\"matched\":{matched},\"match_end_offsets\":[{}],\"matched_patterns\":[{}],\"require_prior\":[{}]}}",
+                    offs.join(","),
+                    mp.join(","),
+                    cr.join(",")
+                );
+            } else {
+                println!("matched={matched} text={text:?}");
+                if !hits.is_empty() {
+                    println!("  match_end_offsets: {hits:?}");
+                }
+                for (src, is_re) in &matched_pats {
+                    let kind = if *is_re { "regex" } else { "word" };
+                    println!("  matched_pattern ({kind}): {src:?}");
+                }
+                for (id, sc, pm, bm) in &choreo_results {
+                    println!(
+                        "  require_prior[{id}] (scope={sc}): prior_matched={pm} block_matched={bm}"
+                    );
+                }
+            }
+            if matched {
+                process::exit(1);
             }
         }
         _ => usage(),

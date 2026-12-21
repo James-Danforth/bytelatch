@@ -65,6 +65,9 @@ static inline void lg_llama_sampler_apply(
     if (g == NULL || cur_p == NULL || cur_p->size == 0) {
         return;
     }
+    if (g->log_only) {
+        return;
+    }
     q = ctx->stream.state;
     if (q < 0 || q >= g->num_states) {
         return;
@@ -85,7 +88,23 @@ static inline void lg_llama_sampler_apply(
         }
         if (id >= 0 && id < g->vocab_size) {
             uint32_t word = row_bits[id >> 5];
+            uint32_t r;
             is_banned = ((word >> (id & 31)) & 1u) != 0u;
+            if (!is_banned && g->num_choreo_rules > 0u) {
+                for (r = 0; r < g->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+                    if (((ctx->stream.choreo_latches >> r) & 1u) == 0u) {
+                        int32_t qb = ctx->stream.choreo_block_states[r];
+                        const lg_choreo_rule_view_t *rule = &g->choreo_rules[r];
+                        if (qb >= 0 && qb < rule->block_num_states) {
+                            uint32_t rword = rule->block_ban_bits[(size_t)qb * (size_t)g->num_words + (size_t)(id >> 5)];
+                            if (((rword >> (id & 31)) & 1u) != 0u) {
+                                is_banned = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
         if (is_banned) {
             if (need_unmask_backup && val > neg_inf) {
@@ -149,6 +168,99 @@ static inline void lg_llama_sampler_apply(
     if (heap_saved != NULL) {
         free(heap_saved);
     }
+
+    if (g->entropy_enabled && cur_p->size > 0) {
+        double max_l = -INFINITY;
+        double sum_exp = 0.0;
+        double sum_p_logp = 0.0;
+        for (i = 0; i < cur_p->size; ++i) {
+            double v = (double)cur_p->data[i].logit;
+            if (isfinite(v) && v > max_l) {
+                max_l = v;
+            }
+        }
+        if (isfinite(max_l)) {
+            for (i = 0; i < cur_p->size; ++i) {
+                double v = (double)cur_p->data[i].logit;
+                if (isfinite(v)) {
+                    sum_exp += exp(v - max_l);
+                }
+            }
+            if (sum_exp > 0.0 && isfinite(sum_exp)) {
+                double log_z = log(sum_exp);
+                for (i = 0; i < cur_p->size; ++i) {
+                    double v = (double)cur_p->data[i].logit;
+                    if (isfinite(v)) {
+                        double lp = (v - max_l) - log_z;
+                        sum_p_logp += exp(lp) * lp;
+                    }
+                }
+            }
+        }
+        {
+            float h = (-sum_p_logp > 0.0) ? (float)(-sum_p_logp) : 0.0f;
+            uint32_t win = g->entropy_window;
+            uint32_t k;
+            double sum = 0.0;
+            if (win < 1u) {
+                win = 1u;
+            }
+            if (win > LG_MAX_ENTROPY_WINDOW) {
+                win = LG_MAX_ENTROPY_WINDOW;
+            }
+            ctx->stream.last_entropy_nats = h;
+            ctx->stream.entropy_ring[ctx->stream.entropy_head] = h;
+            ctx->stream.entropy_head = (ctx->stream.entropy_head + 1u) % win;
+            if (ctx->stream.entropy_count < win) {
+                ctx->stream.entropy_count++;
+            }
+            ctx->stream.entropy_total_seen++;
+            for (k = 0; k < ctx->stream.entropy_count; ++k) {
+                sum += (double)ctx->stream.entropy_ring[k];
+            }
+            ctx->stream.rolling_entropy_nats = (float)(sum / (double)ctx->stream.entropy_count);
+            if (ctx->stream.entropy_total_seen >= g->entropy_min_tokens &&
+                ctx->stream.entropy_count >= win &&
+                ctx->stream.rolling_entropy_nats > g->max_entropy_nats) {
+                ctx->stream.entropy_tripped = true;
+                ctx->stream.entropy_trip_count++;
+                if (g->eos_token_id >= 0) {
+                    if (eos_idx >= 0) {
+                        for (i = 0; i < cur_p->size; ++i) {
+                            cur_p->data[i].logit = neg_inf;
+                        }
+                        cur_p->data[eos_idx].logit = 0.0f;
+                    } else {
+                        cur_p->data[0].id = (llama_token)g->eos_token_id;
+                        cur_p->data[0].logit = 0.0f;
+                        cur_p->data[0].p = 0.0f;
+                        cur_p->size = 1;
+                    }
+                    cur_p->sorted = false;
+                }
+            }
+        }
+    }
+}
+
+static inline bool lg_llama_sampler_unlock_rule(struct llama_sampler *smpl, const char *rule_id) {
+    lg_llama_sampler_ctx_t *ctx = (lg_llama_sampler_ctx_t *)smpl->ctx;
+    return lg_unlock_rule(ctx->guard, &ctx->stream, rule_id);
+}
+
+static inline bool lg_llama_sampler_lock_rule(struct llama_sampler *smpl, const char *rule_id) {
+    lg_llama_sampler_ctx_t *ctx = (lg_llama_sampler_ctx_t *)smpl->ctx;
+    return lg_lock_rule(ctx->guard, &ctx->stream, rule_id);
+}
+
+static inline bool lg_llama_sampler_is_rule_unlocked(const struct llama_sampler *smpl, const char *rule_id) {
+    const lg_llama_sampler_ctx_t *ctx = (const lg_llama_sampler_ctx_t *)smpl->ctx;
+    return lg_is_rule_unlocked(ctx->guard, &ctx->stream, rule_id);
+}
+
+static inline void lg_llama_sampler_reset_turn(struct llama_sampler *smpl) {
+    lg_llama_sampler_ctx_t *ctx = (lg_llama_sampler_ctx_t *)smpl->ctx;
+    lg_stream_reset_turn(&ctx->stream, ctx->guard);
 }
 
 static inline void lg_llama_sampler_reset(struct llama_sampler *smpl) {

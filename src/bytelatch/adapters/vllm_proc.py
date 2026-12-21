@@ -165,29 +165,34 @@ class ByteLatchProcessor(LogitsProcessor):
             self.last_entropy = torch.zeros(m, dtype=torch.float32, device=device)
             self.entropy_trip_count = torch.zeros((1,), dtype=torch.int64, device=device)
 
-        # v0.4 Telemetry Bridge (bridges GPU entropy trips & audit context to TelemetryExporter)
+        # v0.4 Telemetry Bridge (GPU interventions, dead-ends, entropy trips, choreo unlocks)
         from bytelatch.telemetry import TelemetryExporter
 
+        self.ban_intervention_count: torch.Tensor = torch.zeros(
+            (1,), dtype=torch.int64, device=device
+        )
+        self.choreo_unlock_count: torch.Tensor = torch.zeros((1,), dtype=torch.int64, device=device)
         self.telemetry_exporter = TelemetryExporter(self.rust_guard, start_thread=False)
+        self._last_gpu_interventions: int = 0
+        self._last_gpu_dead_ends: int = 0
         self._last_gpu_entropy_trips: int = 0
-        self._telemetry_stop = None
-        if self.guard.entropy_enabled and self.entropy_trip_count is not None:
-            import threading
+        self._last_gpu_choreo_unlocks: int = 0
+        import threading
 
-            stop_ev = threading.Event()
-            self._telemetry_stop = stop_ev
-            interval_s = max(
-                0.05, float(self.rust_guard.telemetry_config.get("export_interval_ms", 50)) / 1000.0
-            )
+        stop_ev = threading.Event()
+        self._telemetry_stop: threading.Event | None = stop_ev
+        interval_s = max(
+            0.05, float(self.rust_guard.telemetry_config.get("export_interval_ms", 50)) / 1000.0
+        )
 
-            def _poll_gpu_telemetry() -> None:
-                while not stop_ev.wait(interval_s):
-                    self._flush_gpu_telemetry()
+        def _poll_gpu_telemetry() -> None:
+            while not stop_ev.wait(interval_s):
+                self._flush_gpu_telemetry()
 
-            t = threading.Thread(
-                target=_poll_gpu_telemetry, name="bytelatch-vllm-telemetry", daemon=True
-            )
-            t.start()
+        t = threading.Thread(
+            target=_poll_gpu_telemetry, name="bytelatch-vllm-telemetry", daemon=True
+        )
+        t.start()
 
         self._active = True
 
@@ -203,17 +208,60 @@ class ByteLatchProcessor(LogitsProcessor):
         )
 
     def _flush_gpu_telemetry(self) -> None:
-        if self.entropy_trip_count is None or self.guard is None:
+        if self.guard is None:
             return
-        cur_trips = int(self.entropy_trip_count.item())
-        if cur_trips > self._last_gpu_entropy_trips:
-            delta = cur_trips - self._last_gpu_entropy_trips
-            self._last_gpu_entropy_trips = cur_trips
+        cur_bans = int(self.ban_intervention_count.item())
+        if cur_bans > self._last_gpu_interventions:
+            delta = cur_bans - self._last_gpu_interventions
+            self._last_gpu_interventions = cur_bans
+            self.telemetry_exporter.emit_external_event(
+                "top1_blocked",
+                {"count": delta, "source": "gpu_triton"},
+            )
+        cur_dead = int(self.guard.dead_end_count.item())
+        if cur_dead > self._last_gpu_dead_ends:
+            delta = cur_dead - self._last_gpu_dead_ends
+            self._last_gpu_dead_ends = cur_dead
             for _ in range(delta):
                 self.telemetry_exporter.emit_external_event(
-                    "entropy_trip",
+                    "dead_end",
                     {"eos_token_id": self.guard.eos_token_id, "source": "gpu_triton"},
                 )
+        if self.entropy_trip_count is not None:
+            cur_trips = int(self.entropy_trip_count.item())
+            if cur_trips > self._last_gpu_entropy_trips:
+                delta = cur_trips - self._last_gpu_entropy_trips
+                self._last_gpu_entropy_trips = cur_trips
+                for _ in range(delta):
+                    self.telemetry_exporter.emit_external_event(
+                        "entropy_trip",
+                        {"eos_token_id": self.guard.eos_token_id, "source": "gpu_triton"},
+                    )
+        cur_unlocks = int(self.choreo_unlock_count.item())
+        if cur_unlocks > self._last_gpu_choreo_unlocks:
+            delta = cur_unlocks - self._last_gpu_choreo_unlocks
+            self._last_gpu_choreo_unlocks = cur_unlocks
+            for _ in range(delta):
+                self.telemetry_exporter.emit_external_event(
+                    "choreo_unlock",
+                    {"source": "gpu_triton"},
+                )
+
+    def telemetry_counters(self) -> Any:
+        """Return a Prometheus-compatible `TelemetryCounters` snapshot of GPU counters."""
+        from bytelatch.telemetry import TelemetryCounters
+
+        if self.guard is None:
+            return TelemetryCounters(0, 0, 0, 0, 0)
+        return TelemetryCounters(
+            interventions_total=int(self.ban_intervention_count.item()),
+            dead_ends_total=int(self.guard.dead_end_count.item()),
+            entropy_trips_total=(
+                int(self.entropy_trip_count.item()) if self.entropy_trip_count is not None else 0
+            ),
+            choreo_unlocks_total=int(self.choreo_unlock_count.item()),
+            dropped_events_total=0,
+        )
 
     @classmethod
     def validate_params(cls, sampling_params: SamplingParams) -> None:
@@ -369,6 +417,7 @@ class ByteLatchProcessor(LogitsProcessor):
                     self.req_states.all_token_ids.gpu,
                     self.req_states.prompt_len.gpu,
                     self.req_states.total_len.gpu,
+                    unlock_count=self.choreo_unlock_count,
                 )
 
         # 2. Advance v0.1 base DFA & apply base ban bitmask.
@@ -393,7 +442,9 @@ class ByteLatchProcessor(LogitsProcessor):
         )
         if self._row_states_buf is None or self._row_states_buf.shape[0] < row_states.shape[0]:
             self._row_states_buf = row_states
-        triton_kernels.apply_ban_mask(logits, row_states, self.guard)
+        triton_kernels.apply_ban_mask(
+            logits, row_states, self.guard, ban_count=self.ban_intervention_count
+        )
         if self.guard.soft_penalty > 0.0:
             triton_kernels.apply_soft_penalty(
                 logits,
