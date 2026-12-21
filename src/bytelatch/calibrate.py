@@ -68,7 +68,9 @@ class CalibrationReport:
         action: Literal["force_eos", "log_only"] = "force_eos",
     ) -> str:
         if self.recommended_max_entropy is None:
-            raise ValueError("Cannot render entropy YAML: no entropy observations were found in logs")
+            raise ValueError(
+                "Cannot render entropy YAML: no entropy observations were found in logs"
+            )
         lines = [
             "entropy:",
             "  enabled: true",
@@ -100,7 +102,9 @@ def _entropy_from_logprobs_nats(logprobs: list[float]) -> float:
     return max(0.0, h)
 
 
-def _extract_entropies_from_record(rec: dict[str, Any], target_unit: Literal["bits", "nats"]) -> list[float]:
+def _extract_entropies_from_record(
+    rec: dict[str, Any], target_unit: Literal["bits", "nats"]
+) -> list[float]:
     """Extract per-token or per-step entropy values converted to `target_unit`."""
     conv_from_nats = _LOG2_E if target_unit == "bits" else 1.0
     conv_from_bits = 1.0 if target_unit == "bits" else _LN_2
@@ -115,7 +119,11 @@ def _extract_entropies_from_record(rec: dict[str, Any], target_unit: Literal["bi
     ):
         val = rec.get(key)
         if isinstance(val, list) and val:
-            out = [float(x) * mult for x in val if isinstance(x, (int, float)) and math.isfinite(float(x))]
+            out = [
+                float(x) * mult
+                for x in val
+                if isinstance(x, (int, float)) and math.isfinite(float(x))
+            ]
             if out:
                 return out
 

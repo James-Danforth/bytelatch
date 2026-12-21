@@ -6,6 +6,7 @@ executes zero-host-sync Triton kernels on GPU VRAM.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import weakref
@@ -47,10 +48,8 @@ def _mark_attached(req_states: Any) -> bool:
     if key in _ATTACHED_IDS:
         return False
     _ATTACHED_IDS.add(key)
-    try:
+    with contextlib.suppress(TypeError):
         _ATTACHED_FINALIZERS.append(weakref.finalize(anchor, _ATTACHED_IDS.discard, key))
-    except TypeError:
-        pass
     return True
 
 
@@ -84,7 +83,9 @@ class ByteLatchProcessor(LogitsProcessor):
         self._row_states_buf: torch.Tensor | None = None
 
         if not _mark_attached(req_states):
-            logger.warning("ByteLatchProcessor already attached via entry point; skipping duplicate.")
+            logger.warning(
+                "ByteLatchProcessor already attached via entry point; skipping duplicate."
+            )
             return
 
         policy_env = os.environ.get("BYTELATCH_POLICY", "").strip()
@@ -122,7 +123,9 @@ class ByteLatchProcessor(LogitsProcessor):
         self.enabled_gpu: torch.Tensor = torch.zeros(m, dtype=torch.bool, device=device)
         self.staged_slots_cpu: torch.Tensor = torch.empty(m, dtype=torch.int64, pin_memory=pin)
         self.staged_slots_gpu: torch.Tensor = torch.empty(m, dtype=torch.int64, device=device)
-        self.slot_state: torch.Tensor = torch.full((m,), self.guard.start_text, dtype=torch.int32, device=device)
+        self.slot_state: torch.Tensor = torch.full(
+            (m,), self.guard.start_text, dtype=torch.int32, device=device
+        )
         self.slot_cursor: torch.Tensor = torch.zeros(m, dtype=torch.int32, device=device)
 
         # v0.3 require_prior per-slot GPU state (supports remote `scope: external` via extra_args)
@@ -173,19 +176,24 @@ class ByteLatchProcessor(LogitsProcessor):
 
             stop_ev = threading.Event()
             self._telemetry_stop = stop_ev
-            interval_s = max(0.05, float(self.rust_guard.telemetry_config.get("export_interval_ms", 50)) / 1000.0)
+            interval_s = max(
+                0.05, float(self.rust_guard.telemetry_config.get("export_interval_ms", 50)) / 1000.0
+            )
 
             def _poll_gpu_telemetry() -> None:
                 while not stop_ev.wait(interval_s):
                     self._flush_gpu_telemetry()
 
-            t = threading.Thread(target=_poll_gpu_telemetry, name="bytelatch-vllm-telemetry", daemon=True)
+            t = threading.Thread(
+                target=_poll_gpu_telemetry, name="bytelatch-vllm-telemetry", daemon=True
+            )
             t.start()
 
         self._active = True
 
         logger.info(
-            "ByteLatch active (Rust core): policy=%s dfa_states=%d choreo_rules=%d entropy=%s soft_penalty=%.2f vocab=%d",
+            "ByteLatch active (Rust core): policy=%s dfa_states=%d choreo_rules=%d "
+            "entropy=%s soft_penalty=%.2f vocab=%d",
             policy_env,
             self.guard.num_states,
             num_rules,
@@ -235,17 +243,21 @@ class ByteLatchProcessor(LogitsProcessor):
                 )
         if "bytelatch_unlocked_rules" in extra:
             rules = extra["bytelatch_unlocked_rules"]
-            if not isinstance(rules, list) or len(rules) > 32 or not all(
-                isinstance(r, str) and r.strip() for r in rules
+            if (
+                not isinstance(rules, list)
+                or len(rules) > 32
+                or not all(isinstance(r, str) and r.strip() for r in rules)
             ):
                 raise ValueError(
-                    "extra_args['bytelatch_unlocked_rules'] must be a list of up to 32 non-empty rule ID strings"
+                    "extra_args['bytelatch_unlocked_rules'] must be a list of "
+                    "up to 32 non-empty rule ID strings"
                 )
             if has_pol:
                 unknown = [r for r in rules if r not in valid_rules]
                 if unknown:
                     raise ValueError(
-                        f"Unknown require_prior rule ID(s) in extra_args['bytelatch_unlocked_rules']: {unknown}"
+                        "Unknown require_prior rule ID(s) in "
+                        f"extra_args['bytelatch_unlocked_rules']: {unknown}"
                     )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
@@ -257,7 +269,9 @@ class ByteLatchProcessor(LogitsProcessor):
             if self._allow_opt_out:
                 enabled = False
             elif not self._opt_out_warned:
-                logger.warning("Request attempted opt-out while allow_opt_out=false; enforcing guard.")
+                logger.warning(
+                    "Request attempted opt-out while allow_opt_out=false; enforcing guard."
+                )
                 self._opt_out_warned = True
         self.enabled_np[req_idx] = enabled
         self.enabled_cpu[req_idx] = enabled
@@ -266,12 +280,15 @@ class ByteLatchProcessor(LogitsProcessor):
             for rid in extra.get("bytelatch_unlocked_rules", ()):
                 bit = self._choreo_id_to_bit.get(rid)
                 if bit is None:
-                    raise ValueError(f"Unknown require_prior rule ID in bytelatch_unlocked_rules: {rid!r}")
+                    raise ValueError(
+                        f"Unknown require_prior rule ID in bytelatch_unlocked_rules: {rid!r}"
+                    )
                 latch_mask |= bit
             self.init_latches_cpu[req_idx] = latch_mask
         elif extra.get("bytelatch_unlocked_rules"):
             raise ValueError(
-                "extra_args['bytelatch_unlocked_rules'] passed, but policy has no require_prior rules"
+                "extra_args['bytelatch_unlocked_rules'] passed, "
+                "but policy has no require_prior rules"
             )
         trace_id = extra.get("bytelatch_trace_id")
         tenant_id = extra.get("bytelatch_tenant_id")
@@ -306,7 +323,9 @@ class ByteLatchProcessor(LogitsProcessor):
                 and self.slot_block_states is not None
             ):
                 self.init_latches_gpu.copy_(self.init_latches_cpu, non_blocking=True)
-                self.slot_latches.index_copy_(0, idx_gpu, self.init_latches_gpu.index_select(0, idx_gpu))
+                self.slot_latches.index_copy_(
+                    0, idx_gpu, self.init_latches_gpu.index_select(0, idx_gpu)
+                )
                 for r_idx, rule in enumerate(self.guard.choreo_rules):
                     self.slot_prior_states[r_idx].index_fill_(0, idx_gpu, rule.prior_start_text)
                     self.slot_block_states[r_idx].index_fill_(0, idx_gpu, rule.block_start_text)

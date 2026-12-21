@@ -16,7 +16,11 @@ from bytelatch.errors import VocabError
 
 
 def _gpt2_unicode_to_byte() -> dict[str, int]:
-    bs = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAC + 1)) + list(range(0xAE, 0xFF + 1))
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(0xA1, 0xAC + 1))
+        + list(range(0xAE, 0xFF + 1))
+    )
     cs = list(bs)
     n = 0
     for b in range(256):
@@ -24,7 +28,7 @@ def _gpt2_unicode_to_byte() -> dict[str, int]:
             bs.append(b)
             cs.append(256 + n)
             n += 1
-    return {chr(c): b for b, c in zip(bs, cs)}
+    return {chr(c): b for b, c in zip(bs, cs, strict=True)}
 
 
 def _parse_byte_fallback(tok: str) -> bytes | None:
@@ -78,7 +82,7 @@ def extract_tokenizer_csr(
 
     # Tier 1: xgrammar (preferred in vLLM / SGLang)
     try:
-        import xgrammar as xgr  # type: ignore[import-not-found]
+        import xgrammar as xgr
 
         info = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=vocab_size)
         decoded = info.decoded_vocab
@@ -111,7 +115,9 @@ def extract_tokenizer_csr(
                         pieces.append(tok_str.encode("utf-8"))
                 else:
                     fb = _parse_byte_fallback(tok_str)
-                    pieces.append(fb if fb is not None else tok_str.replace("\u2581", " ").encode("utf-8"))
+                    pieces.append(
+                        fb if fb is not None else tok_str.replace("\u2581", " ").encode("utf-8")
+                    )
 
     # Tier 3: tiktoken / llama-cpp-python `Llama`
     if pieces is None:
@@ -142,12 +148,12 @@ def extract_tokenizer_csr(
 
 def resolve_vllm_tokenizer(vllm_config: Any) -> tuple[Any, int | None]:
     """Resolve vLLM's tokenizer and primary EOS token ID lazily."""
-    from vllm.tokenizers import cached_tokenizer_from_config  # type: ignore[import-not-found]
+    from vllm.tokenizers import cached_tokenizer_from_config
 
     mc = vllm_config.model_config
     tok = cached_tokenizer_from_config(mc)
     if tok is None:
-        from transformers import AutoTokenizer  # type: ignore[import-not-found]
+        from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(
             mc.tokenizer,

@@ -228,7 +228,7 @@ if HAS_TRITON:
             return
 
         row_base = logits_ptr + row * tl.full((), logits_stride, dtype=tl.int64)
-        if eos_token_id >= 0 and eos_token_id < vocab_size:
+        if eos_token_id >= 0 and eos_token_id < vocab_size:  # noqa: SIM102
             if tl.load(row_base + eos_token_id) > -float("inf"):
                 return
 

@@ -42,7 +42,10 @@ def main(argv: list[str] | None = None) -> int:
     # `bytelatch init`
     p_init = sub.add_parser(
         "init",
-        help="Generate a v0.6 guard.yml (dependent latches & conditionals) from an MCP or OpenAI tool spec",
+        help=(
+            "Generate a v0.6 guard.yml (dependent latches & conditionals) "
+            "from an MCP or OpenAI tool spec"
+        ),
     )
     p_init.add_argument(
         "--spec",
@@ -258,7 +261,8 @@ def main(argv: list[str] | None = None) -> int:
             if report.recommended_max_entropy is not None:
                 print(
                     f"  recommended:     max_token_entropy={report.recommended_max_entropy:.3f} "
-                    f"{report.unit} (min_output_tokens={report.min_output_tokens}, method={report.method})"
+                    f"{report.unit} (min_output_tokens={report.min_output_tokens}, "
+                    f"method={report.method})"
                 )
             else:
                 print("  recommended:     no entropy/logprob observations found in logs")
@@ -324,7 +328,9 @@ def main(argv: list[str] | None = None) -> int:
                 splits = [
                     {
                         "id": int(tid),
-                        "text": tok.decode_single_token_bytes(int(tid)).decode("utf-8", errors="replace"),
+                        "text": tok.decode_single_token_bytes(int(tid)).decode(
+                            "utf-8", errors="replace"
+                        ),
                     }
                     for tid in ids
                 ]

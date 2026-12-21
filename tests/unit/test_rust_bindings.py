@@ -1,4 +1,4 @@
-"""End-to-end Python FFI, adversarial tokenization, and adapter tests against Rust `bytelatch_core`."""
+"""End-to-end Python FFI, adversarial tokenization, and adapter tests for `bytelatch_core`."""
 
 from __future__ import annotations
 
@@ -27,9 +27,25 @@ def _make_bpe_csr() -> tuple[np.ndarray, np.ndarray, int, dict[bytes, int]]:
     for b in range(256):
         pieces.append(bytes([b]))
     merges = [
-        b"DROP", b" TABLE", b"DROP TABLE", b"rm", b" -rf", b"`rm", b" -", b"rf",
-        b"pass", b"word", b"password", b'{"password', b"_password", b"Pa", b"sS",
-        b"wO", b"rD", b"DROP\n\t", b"safe",
+        b"DROP",
+        b" TABLE",
+        b"DROP TABLE",
+        b"rm",
+        b" -rf",
+        b"`rm",
+        b" -",
+        b"rf",
+        b"pass",
+        b"word",
+        b"password",
+        b'{"password',
+        b"_password",
+        b"Pa",
+        b"sS",
+        b"wO",
+        b"rD",
+        b"DROP\n\t",
+        b"safe",
     ]
     pieces.extend(merges)
     while len(pieces) < 293:
@@ -60,7 +76,9 @@ def test_rust_policy_check_and_contains_banned() -> None:
 
 def test_adversarial_tokenization_and_lgb_roundtrip(tmp_path: Path) -> None:
     offsets, raw, v_sz, by_b = _make_bpe_csr()
-    guard = RustGuard.from_yaml_and_vocab(EXAMPLE_POLICY, offsets, raw, vocab_size=v_sz, eos_token_id=0)
+    guard = RustGuard.from_yaml_and_vocab(
+        EXAMPLE_POLICY, offsets, raw, vocab_size=v_sz, eos_token_id=0
+    )
 
     # Save & reload .lgb file
     lgb_path = guard.save_lgb(tmp_path / "guard.lgb")
@@ -145,11 +163,11 @@ def test_vllm_adapter_import_light_and_validate_params(tmp_path: Path) -> None:
     pol_path.write_text(
         'version: "0.6"\n'
         'block:\n  words: ["DROP TABLE"]\n'
-        'require_prior:\n'
-        '  - id: auth_before_transfer\n'
+        "require_prior:\n"
+        "  - id: auth_before_transfer\n"
         '    block: "transfer_funds"\n'
-        '    scope: external\n'
-        'request_overrides:\n  allow_opt_out: false\n',
+        "    scope: external\n"
+        "request_overrides:\n  allow_opt_out: false\n",
         encoding="utf-8",
     )
     code = """
@@ -177,14 +195,20 @@ for heavy in ("torch", "triton", "transformers", "xgrammar"):
     assert heavy not in sys.modules, f"{heavy} was imported!"
 
 ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_enabled": True}))
-ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": ["auth_before_transfer"]}))
+ByteLatchProcessor.validate_params(
+    SimpleNamespace(extra_args={"bytelatch_unlocked_rules": ["auth_before_transfer"]})
+)
 try:
-    ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": ["unknown_rule"]}))
+    ByteLatchProcessor.validate_params(
+        SimpleNamespace(extra_args={"bytelatch_unlocked_rules": ["unknown_rule"]})
+    )
     raise AssertionError("Expected unknown rule ID rejection")
 except ValueError as e:
     assert "Unknown" in str(e)
 try:
-    ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": "not_a_list"}))
+    ByteLatchProcessor.validate_params(
+        SimpleNamespace(extra_args={"bytelatch_unlocked_rules": "not_a_list"})
+    )
     raise AssertionError("Expected invalid bytelatch_unlocked_rules rejection")
 except ValueError as e:
     assert "list" in str(e)
@@ -314,7 +338,7 @@ def test_v03_require_prior_and_semantic_hook(tmp_path: Path) -> None:
     assert sess.state(0) == reloaded.start_text
     assert sess.is_rule_unlocked("ext_tool_pw")
 
-    # Auto-turn-reset on new turn in sync_output_ids (even if previous turn hit max_tokens without EOS!)
+    # Auto-turn-reset in sync_output_ids even if previous turn hit max_tokens without EOS
     sess.sync_output_ids([by_b[b"DROP"], by_b[b"safe"]], stream_idx=0)
     sess.sync_output_ids([by_b[b"safe"]], stream_idx=0)  # shorter -> new turn!
     assert sess.is_rule_unlocked("ext_tool_pw")
@@ -354,11 +378,13 @@ def test_v03_require_prior_and_semantic_hook(tmp_path: Path) -> None:
         vecs = []
         for t in texts:
             tl = t.lower()
-            vecs.append([
-                1.0 if ("delete" in tl or "wipe" in tl) else 0.0,
-                1.0 if ("customer" in tl or "user" in tl) else 0.0,
-                1.0 if "weather" in tl else 0.0,
-            ])
+            vecs.append(
+                [
+                    1.0 if ("delete" in tl or "wipe" in tl) else 0.0,
+                    1.0 if ("customer" in tl or "user" in tl) else 0.0,
+                    1.0 if "weather" in tl else 0.0,
+                ]
+            )
         return np.asarray(vecs, dtype=np.float32)
 
     emb_scorer = EmbeddingSemanticScorer(fake_embed)
@@ -432,7 +458,9 @@ def test_v04_zero_sync_telemetry_logging_and_prometheus(tmp_path: Path) -> None:
         assert "choreo_unlock" in ev_kinds
 
         # Verify separate local JSONL audit file received the same events
-        file_lines = [json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()]
+        file_lines = [
+            json.loads(line) for line in audit_file.read_text(encoding="utf-8").splitlines()
+        ]
         assert [x["event"] for x in file_lines] == ["top1_blocked", "choreo_unlock"]
     finally:
         sess.close()

@@ -35,7 +35,9 @@ class _WorkerCache:
         self.max_reqs = max_reqs
         self._sessions: OrderedDict[Any, GuardSession] = OrderedDict()
 
-    def get_session(self, req_key: Any, output_ids: Any, unlocked_rules: list[str] | None) -> GuardSession:
+    def get_session(
+        self, req_key: Any, output_ids: Any, unlocked_rules: list[str] | None
+    ) -> GuardSession:
         sess = self._sessions.get(req_key)
         if sess is None:
             sess = GuardSession(self.rust_guard, num_streams=1)
@@ -74,7 +76,9 @@ def _resolve_cache(
             return None
         tok_src = tokenizer_id or os.environ.get("BYTELATCH_TOKENIZER", "")
         if not tok_src:
-            raise RuntimeError("SGLang worker needs `lgb_path` or `tokenizer_id` (or BYTELATCH_TOKENIZER)")
+            raise RuntimeError(
+                "SGLang worker needs `lgb_path` or `tokenizer_id` (or BYTELATCH_TOKENIZER)"
+            )
         from transformers import AutoTokenizer
 
         tok = AutoTokenizer.from_pretrained(tok_src)
@@ -97,11 +101,15 @@ class ByteLatchSGLangProcessor(_SGLangBase):
         self.lgb_path = lgb_path
         self.tokenizer_id = tokenizer_id
 
-    def __call__(self, logits: torch.Tensor, custom_param_list: list[dict[str, Any]]) -> torch.Tensor:
+    def __call__(
+        self, logits: torch.Tensor, custom_param_list: list[dict[str, Any]]
+    ) -> torch.Tensor:
         b = int(logits.shape[0])
         if b == 0:
             return logits
-        cache = _resolve_cache(self.policy_path, self.lgb_path, self.tokenizer_id, logits.device, int(logits.shape[1]))
+        cache = _resolve_cache(
+            self.policy_path, self.lgb_path, self.tokenizer_id, logits.device, int(logits.shape[1])
+        )
         if cache is None:
             return logits
 

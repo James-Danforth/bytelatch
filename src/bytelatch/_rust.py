@@ -206,7 +206,10 @@ def get_lib() -> ctypes.CDLL:
     lib.lg_rust_bytes_free.restype = None
 
     lib.lg_rust_guard_from_lgb.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_bool, ctypes.POINTER(ctypes.c_int32)
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_int32),
     ]
     lib.lg_rust_guard_from_lgb.restype = ctypes.c_void_p
 
@@ -222,39 +225,68 @@ def get_lib() -> ctypes.CDLL:
     lib.lg_rust_guard_to_lgb.argtypes = [ctypes.c_void_p, ctypes.POINTER(_LgByteBuf)]
     lib.lg_rust_guard_to_lgb.restype = ctypes.c_int32
 
-    lib.lg_rust_accept_token.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32]
+    lib.lg_rust_accept_token.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+    ]
     lib.lg_rust_accept_token.restype = None
 
     lib.lg_rust_accept_tokens.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_void_p, ctypes.c_size_t
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
     ]
     lib.lg_rust_accept_tokens.restype = None
 
     lib.lg_rust_apply_dense_f32.argtypes = [
-        ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.lg_rust_apply_dense_f32.restype = ctypes.c_size_t
 
     lib.lg_rust_apply_dense_batch_f32.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.lg_rust_apply_dense_batch_f32.restype = None
 
     lib.lg_rust_compile_yaml_gguf_to_lgb.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32,
-        ctypes.POINTER(_LgByteBuf), ctypes.POINTER(_LgByteBuf)
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
     ]
     lib.lg_rust_compile_yaml_gguf_to_lgb.restype = ctypes.c_int32
 
     lib.lg_rust_compile_yaml_vocab_to_lgb.argtypes = [
-        ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
-        ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(_LgByteBuf), ctypes.POINTER(_LgByteBuf)
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
     ]
     lib.lg_rust_compile_yaml_vocab_to_lgb.restype = ctypes.c_int32
 
     lib.lg_rust_check_yaml.argtypes = [
-        ctypes.c_char_p, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_bool), ctypes.POINTER(_LgByteBuf)
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_bool),
+        ctypes.POINTER(_LgByteBuf),
     ]
     lib.lg_rust_check_yaml.restype = ctypes.c_int32
 
@@ -681,7 +713,9 @@ class RustGuard:
                 self._lib.lg_rust_bytes_free(buf)
 
     @classmethod
-    def from_lgb_file(cls, path: str | os.PathLike[str], *, verify_tables: bool = True) -> RustGuard:
+    def from_lgb_file(
+        cls, path: str | os.PathLike[str], *, verify_tables: bool = True
+    ) -> RustGuard:
         p = Path(path)
         if not p.is_file():
             raise FormatError(f".lgb file not found: {p}")
@@ -698,8 +732,11 @@ class RustGuard:
     ) -> RustGuard:
         yaml_text = (
             Path(policy_path_or_yaml).read_text(encoding="utf-8-sig")
-            if isinstance(policy_path_or_yaml, Path) or (
-                isinstance(policy_path_or_yaml, str) and "\n" not in policy_path_or_yaml and Path(policy_path_or_yaml).is_file()
+            if isinstance(policy_path_or_yaml, Path)
+            or (
+                isinstance(policy_path_or_yaml, str)
+                and "\n" not in policy_path_or_yaml
+                and Path(policy_path_or_yaml).is_file()
             )
             else str(policy_path_or_yaml)
         )
@@ -751,8 +788,11 @@ class RustGuard:
     ) -> RustGuard:
         yaml_text = (
             Path(policy_path_or_yaml).read_text(encoding="utf-8-sig")
-            if isinstance(policy_path_or_yaml, Path) or (
-                isinstance(policy_path_or_yaml, str) and "\n" not in policy_path_or_yaml and Path(policy_path_or_yaml).is_file()
+            if isinstance(policy_path_or_yaml, Path)
+            or (
+                isinstance(policy_path_or_yaml, str)
+                and "\n" not in policy_path_or_yaml
+                and Path(policy_path_or_yaml).is_file()
             )
             else str(policy_path_or_yaml)
         )
@@ -826,11 +866,19 @@ class RustGuard:
         if arr.size == 0:
             return state
         c_state = ctypes.c_int32(state)
-        self._lib.lg_rust_accept_tokens(self._handle, ctypes.byref(c_state), arr.ctypes.data, int(arr.size))
+        self._lib.lg_rust_accept_tokens(
+            self._handle, ctypes.byref(c_state), arr.ctypes.data, int(arr.size)
+        )
         return int(c_state.value)
 
-    def apply_dense_1d(self, state: int, logits: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
-        arr = logits if (logits.dtype == np.float32 and logits.flags.c_contiguous) else np.ascontiguousarray(logits, dtype=np.float32)
+    def apply_dense_1d(
+        self, state: int, logits: npt.NDArray[np.float32]
+    ) -> npt.NDArray[np.float32]:
+        arr = (
+            logits
+            if (logits.dtype == np.float32 and logits.flags.c_contiguous)
+            else np.ascontiguousarray(logits, dtype=np.float32)
+        )
         c_dead = ctypes.c_uint64(self.dead_end_count)
         self._lib.lg_rust_apply_dense_f32(
             self._handle, int(state), arr.ctypes.data, int(arr.shape[0]), ctypes.byref(c_dead)
@@ -844,7 +892,11 @@ class RustGuard:
         self, row_states: npt.NDArray[np.int32], logits: npt.NDArray[np.float32]
     ) -> npt.NDArray[np.float32]:
         states_c = np.ascontiguousarray(row_states, dtype=np.int32)
-        arr = logits if (logits.dtype == np.float32 and logits.flags.c_contiguous) else np.ascontiguousarray(logits, dtype=np.float32)
+        arr = (
+            logits
+            if (logits.dtype == np.float32 and logits.flags.c_contiguous)
+            else np.ascontiguousarray(logits, dtype=np.float32)
+        )
         c_dead = ctypes.c_uint64(self.dead_end_count)
         self._lib.lg_rust_apply_dense_batch_f32(
             self._handle,
@@ -896,9 +948,7 @@ class RustGuard:
             else:
                 self._lib.lg_rust_choreo_reset(self._handle, ctypes.byref(choreo_state))
 
-    def set_choreo_latch(
-        self, choreo_state: ChoreoState, rule_idx: int, *, unlocked: bool
-    ) -> None:
+    def set_choreo_latch(self, choreo_state: ChoreoState, rule_idx: int, *, unlocked: bool) -> None:
         rc = int(
             self._lib.lg_rust_choreo_set_latch(
                 self._handle, ctypes.byref(choreo_state), int(rule_idx), bool(unlocked)
@@ -1015,7 +1065,9 @@ class RustGuard:
 
     def accept_conditional_token(self, cond_state: ConditionalState, token_id: int) -> None:
         if self.num_conditional_rules > 0:
-            self._lib.lg_rust_cond_accept_token(self._handle, ctypes.byref(cond_state), int(token_id))
+            self._lib.lg_rust_cond_accept_token(
+                self._handle, ctypes.byref(cond_state), int(token_id)
+            )
 
     def accept_conditional_tokens(
         self, cond_state: ConditionalState, token_ids: npt.NDArray[np.int32] | list[int]
@@ -1105,10 +1157,14 @@ class RustGuard:
             struct.unpack_from("<QQQQQQ", mv, 48)
         )
         s, v, w, n = self.num_states, self.vocab_size, self.num_words, self.total_tok_bytes
-        delta_np = np.frombuffer(mv, dtype="<i4", count=s * 256, offset=off_delta).reshape(s, 256).copy()
+        delta_np = (
+            np.frombuffer(mv, dtype="<i4", count=s * 256, offset=off_delta).reshape(s, 256).copy()
+        )
         off_np = np.frombuffer(mv, dtype="<i4", count=v + 1, offset=off_tok_off).copy()
         tb_np = np.frombuffer(mv, dtype=np.uint8, count=n, offset=off_tok_bytes).copy()
-        ban_np = np.frombuffer(mv, dtype="<i4", count=s * w, offset=off_ban_bits).reshape(s, w).copy()
+        ban_np = (
+            np.frombuffer(mv, dtype="<i4", count=s * w, offset=off_ban_bits).reshape(s, w).copy()
+        )
 
         dev = torch.device(device)
         choreo_list: list[DeviceChoreoRule] = []

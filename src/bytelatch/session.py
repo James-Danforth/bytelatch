@@ -60,9 +60,7 @@ class GuardSession:
         self._device_guards: dict[str, DeviceGuard] = {}
         self._gpu_entropy: dict[str, tuple[Any, ...]] = {}
         if telemetry or telemetry_file_path is not None:
-            self.enable_telemetry(
-                file_path=telemetry_file_path, interval_ms=telemetry_interval_ms
-            )
+            self.enable_telemetry(file_path=telemetry_file_path, interval_ms=telemetry_interval_ms)
 
     @property
     def log_only(self) -> bool:
@@ -86,7 +84,9 @@ class GuardSession:
         num_streams: int = 1,
         log_only: bool | None = None,
     ) -> GuardSession:
-        if isinstance(tokenizer_or_gguf, (str, os.PathLike)) and str(tokenizer_or_gguf).lower().endswith(".gguf"):
+        if isinstance(tokenizer_or_gguf, (str, os.PathLike)) and str(
+            tokenizer_or_gguf
+        ).lower().endswith(".gguf"):
             guard = RustGuard.from_yaml_and_gguf(
                 policy, tokenizer_or_gguf, vocab_size=vocab_size, eos_token_id=eos_token_id
             )
@@ -186,7 +186,7 @@ class GuardSession:
         *,
         stream_idx: int = 0,
     ) -> None:
-        """Start a new turn (resetting per-turn DFA/entropy while keeping latches) and scan prompt."""
+        """Start a new turn (resetting DFA/entropy while keeping latches) and scan prompt."""
         self.reset(stream_idx, keep_latches=True)
         if self.guard.num_choreo_rules == 0:
             return
@@ -197,9 +197,7 @@ class GuardSession:
             return
         arr = np.asarray(tokens, dtype=np.int32).ravel()
         if arr.size > 0:
-            self.guard.accept_choreo_tokens(
-                self._choreo_states[stream_idx], arr, is_prompt=True
-            )
+            self.guard.accept_choreo_tokens(self._choreo_states[stream_idx], arr, is_prompt=True)
 
     def feed_semantic_text(self, delta: str) -> None:
         """Non-blocking feed of decoded text delta into the attached `SemanticHook`."""
@@ -214,7 +212,7 @@ class GuardSession:
         otel_enabled: bool = True,
         on_event: Any | None = None,
     ) -> TelemetryExporter:
-        """Start background zero-sync telemetry draining into `logging`, optional file, & OTel API."""
+        """Start background zero-sync telemetry draining into logging, file, and OTel API."""
         from bytelatch.telemetry import TelemetryExporter
 
         if self.telemetry_exporter is not None:
@@ -266,7 +264,7 @@ class GuardSession:
         self._num_streams = num_streams
 
     def reset(self, stream_idx: int | None = None, *, keep_latches: bool = False) -> None:
-        """Reset stream state. Pass `keep_latches=True` to reset a turn while keeping unlocked rules."""
+        """Reset stream state; pass `keep_latches=True` to preserve unlocked rules across turns."""
         if stream_idx is None:
             for i in range(self._num_streams):
                 self._states[i] = self.guard.start_text
@@ -337,9 +335,7 @@ class GuardSession:
         self._states[stream_idx] = q
         self._cursors[stream_idx] += int(arr.size)
         if self.guard.num_choreo_rules > 0:
-            self.guard.accept_choreo_tokens(
-                self._choreo_states[stream_idx], arr, is_prompt=False
-            )
+            self.guard.accept_choreo_tokens(self._choreo_states[stream_idx], arr, is_prompt=False)
         if self.guard.num_conditional_rules > 0:
             self.guard.accept_conditional_tokens(self._cond_states[stream_idx], arr)
         return q
@@ -362,9 +358,7 @@ class GuardSession:
         self._states[stream_idx] = q
         self._cursors[stream_idx] = cur_len
         if self.guard.num_choreo_rules > 0:
-            self.guard.accept_choreo_tokens(
-                self._choreo_states[stream_idx], arr, is_prompt=False
-            )
+            self.guard.accept_choreo_tokens(self._choreo_states[stream_idx], arr, is_prompt=False)
         if self.guard.num_conditional_rules > 0:
             self.guard.accept_conditional_tokens(self._cond_states[stream_idx], arr)
         return q
@@ -455,7 +449,9 @@ class GuardSession:
                 return logits
             if logits.ndim == 2:
                 b = int(logits.shape[0])
-                indices = list(range(b)) if stream_indices is None else [int(i) for i in stream_indices]
+                indices = (
+                    list(range(b)) if stream_indices is None else [int(i) for i in stream_indices]
+                )
                 if sem_force and self.guard.eos_token_id < logits.shape[1]:
                     logits[:] = -np.inf
                     logits[:, self.guard.eos_token_id] = 0.0
@@ -509,7 +505,11 @@ class GuardSession:
         )
 
         # Zero-copy CPU torch.Tensor -> Rust native engine!
-        if logits_2d.device.type == "cpu" and logits_2d.dtype == torch.float32 and logits_2d.is_contiguous():
+        if (
+            logits_2d.device.type == "cpu"
+            and logits_2d.dtype == torch.float32
+            and logits_2d.is_contiguous()
+        ):
             self.apply(logits_2d.numpy(), stream_indices=indices)
             return logits
 
@@ -550,7 +550,10 @@ class GuardSession:
             row_latches_t = torch.from_numpy(row_latches_np).to(logits_2d.device, non_blocking=True)
             for r_idx, rule in enumerate(dg.choreo_rules):
                 row_b_np = np.fromiter(
-                    (int(self._choreo_states[i].block_states[r_idx]) if i >= 0 else -1 for i in indices),
+                    (
+                        int(self._choreo_states[i].block_states[r_idx]) if i >= 0 else -1
+                        for i in indices
+                    ),
                     dtype=np.int32,
                     count=b,
                 )

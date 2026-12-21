@@ -107,7 +107,9 @@ block:
   words: ["bad_cmd"]
   action: force_eos
 """
-    guard_eos = RustGuard.from_yaml_and_vocab(yml_eos, tok_off, tok_bytes, vocab_size=v, eos_token_id=0)
+    guard_eos = RustGuard.from_yaml_and_vocab(
+        yml_eos, tok_off, tok_bytes, vocab_size=v, eos_token_id=0
+    )
     sess_eos = GuardSession(guard_eos)
     logits = np.array([0.0, 10.0, 2.0], dtype=np.float32)
     sess_eos.apply(logits)
@@ -121,7 +123,9 @@ block:
   words: ["bad_cmd"]
   action: log_only
 """
-    guard_log = RustGuard.from_yaml_and_vocab(yml_log, tok_off, tok_bytes, vocab_size=v, eos_token_id=0)
+    guard_log = RustGuard.from_yaml_and_vocab(
+        yml_log, tok_off, tok_bytes, vocab_size=v, eos_token_id=0
+    )
     sess_log = GuardSession(guard_log)
     sess_log.enable_telemetry()
     logits2 = np.array([0.0, 10.0, 2.0], dtype=np.float32)
@@ -229,7 +233,13 @@ def test_v06_calibrate_entropy_and_patch_guard(tmp_path: Path) -> None:
 def test_v06_protection_packs_exclude_and_cli() -> None:
     packs = list_packs()
     names = {p["name"] for p in packs}
-    assert {"secrets", "shell_destructive", "sql_destructive", "ssrf_internal", "sensitive_paths"} <= names
+    assert {
+        "secrets",
+        "shell_destructive",
+        "sql_destructive",
+        "ssrf_internal",
+        "sensitive_paths",
+    } <= names
     for p in packs:
         assert 45 <= len(p["patterns"]) <= 55
 
@@ -261,7 +271,7 @@ conditionals:
     logits = np.array([0.0, 1.0, 1.0, 9.0, 8.0], dtype=np.float32)
     session.apply(logits)
     assert np.isneginf(logits[3])  # rm -rf blocked by shell_destructive pack
-    assert logits[4] == 8.0        # chmod -R 777 excluded -> allowed!
+    assert logits[4] == 8.0  # chmod -R 777 excluded -> allowed!
 
     # CLI `bytelatch packs` and `bytelatch packs secrets`
     assert cli_main(["packs"]) == 0
