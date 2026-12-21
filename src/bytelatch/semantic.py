@@ -124,8 +124,8 @@ class EmbeddingSemanticScorer:
             if raw.ndim == 1:
                 raw = raw.reshape(1, -1)
             norms = np.linalg.norm(raw, axis=1, keepdims=True)
-            norms = np.where(norms > 1e-12, norms, 1.0)
-            self._target_vecs = raw / norms
+            norms = np.where(norms > np.float32(1e-12), norms, np.float32(1.0))
+            self._target_vecs = np.asarray(raw / norms, dtype=np.float32)
             self._cached_key = key
         assert self._target_vecs is not None
         return self._target_vecs
