@@ -49,6 +49,15 @@ extern "C" {
 #define LG_FLAG_HAS_ENTROPY 0x4u
 #define LG_FLAG_HAS_CHOREO 0x8u
 #define LG_FLAG_HAS_SOFT_PENALTY 0x10u
+#define LG_FLAG_LOG_ONLY 0x20u
+#define LG_FLAG_HAS_CONDITIONALS 0x40u
+#define LG_FLAG_HAS_RECOVERY 0x80u
+#define LG_MAX_CHOREO_RULES 32u
+#define LG_MAX_ENTROPY_WINDOW 64u
+#define LG_CHOREO_MAGIC 0x31524843u /* "CHR1" little-endian */
+#define LG_CHOREO_SCOPE_OUTPUT 0u
+#define LG_CHOREO_SCOPE_PROMPT_AND_OUTPUT 1u
+#define LG_CHOREO_SCOPE_EXTERNAL 2u
 
 typedef enum {
     LG_OK = 0,
@@ -67,6 +76,19 @@ typedef enum {
 } lg_dead_end_mode_t;
 
 typedef struct {
+    uint32_t scope;
+    char id[64];
+    int32_t prior_num_states;
+    int32_t prior_start_text;
+    const int32_t *prior_delta;
+    const uint8_t *prior_accept;
+    int32_t block_num_states;
+    int32_t block_start_text;
+    const int32_t *block_delta;
+    const uint32_t *block_ban_bits;
+} lg_choreo_rule_view_t;
+
+typedef struct {
     int32_t num_states;
     int32_t vocab_size;
     int32_t num_words;
@@ -76,6 +98,17 @@ typedef struct {
     int32_t eos_token_id; /* -1 if none */
     lg_dead_end_mode_t on_dead_end;
     bool allow_opt_out;
+    bool log_only;
+
+    bool entropy_enabled;
+    float max_entropy_nats;
+    uint32_t entropy_unit; /* 0 = nats, 1 = bits */
+    uint32_t entropy_window;
+    uint32_t entropy_min_tokens;
+    float soft_penalty;
+
+    uint32_t num_choreo_rules;
+    lg_choreo_rule_view_t choreo_rules[LG_MAX_CHOREO_RULES];
 
     const int32_t *delta;        /* [num_states * 256] */
     const uint8_t *accept;       /* [num_states] */
@@ -87,6 +120,17 @@ typedef struct {
 typedef struct {
     int32_t state;
     uint64_t dead_end_count;
+    uint32_t choreo_latches;
+    int32_t choreo_prior_states[LG_MAX_CHOREO_RULES];
+    int32_t choreo_block_states[LG_MAX_CHOREO_RULES];
+    float entropy_ring[LG_MAX_ENTROPY_WINDOW];
+    uint32_t entropy_head;
+    uint32_t entropy_count;
+    uint32_t entropy_total_seen;
+    float last_entropy_nats;
+    float rolling_entropy_nats;
+    bool entropy_tripped;
+    uint64_t entropy_trip_count;
 } lg_stream_t;
 
 LG_API uint32_t lg_crc32_ieee(const uint8_t *data, size_t len);
@@ -99,6 +143,25 @@ LG_API lg_status_t lg_guard_init_from_memory(
 );
 
 LG_API void lg_stream_reset(lg_stream_t *stream, const lg_guard_view_t *guard);
+LG_API void lg_stream_reset_turn(lg_stream_t *stream, const lg_guard_view_t *guard);
+LG_API bool lg_unlock_rule(const lg_guard_view_t *guard, lg_stream_t *stream, const char *rule_id);
+LG_API bool lg_lock_rule(const lg_guard_view_t *guard, lg_stream_t *stream, const char *rule_id);
+LG_API bool lg_is_rule_unlocked(const lg_guard_view_t *guard, const lg_stream_t *stream, const char *rule_id);
+
+LG_API void lg_accept_prompt_tokens(
+    const lg_guard_view_t *guard,
+    lg_stream_t *stream,
+    const int32_t *token_ids,
+    size_t count
+);
+
+LG_API float lg_shannon_entropy_nats(const float *logits, size_t vocab_size);
+LG_API bool lg_apply_entropy_f32(
+    const lg_guard_view_t *guard,
+    lg_stream_t *stream,
+    float *logits,
+    size_t vocab_size
+);
 
 LG_API void lg_accept_token(
     const lg_guard_view_t *guard,
@@ -167,6 +230,13 @@ static inline int32_t lg_read_i32_le(const uint8_t *p) {
     return v;
 }
 
+static inline float lg_read_f32_le(const uint8_t *p) {
+    uint32_t u = lg_read_u32_le(p);
+    float v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
 static inline uint64_t lg_read_u64_le(const uint8_t *p) {
     return ((uint64_t)lg_read_u32_le(p)) | (((uint64_t)lg_read_u32_le(p + 4)) << 32);
 }
@@ -225,7 +295,9 @@ LG_API lg_status_t lg_guard_init_from_memory(
     }
 
     flags = lg_read_u32_le(base + 12);
-    if ((flags & ~(LG_FLAG_DEAD_END_UNMASK | LG_FLAG_ALLOW_OPT_OUT | LG_FLAG_HAS_ENTROPY | LG_FLAG_HAS_CHOREO | LG_FLAG_HAS_SOFT_PENALTY)) != 0u) {
+    if ((flags & ~(LG_FLAG_DEAD_END_UNMASK | LG_FLAG_ALLOW_OPT_OUT | LG_FLAG_HAS_ENTROPY |
+                   LG_FLAG_HAS_CHOREO | LG_FLAG_HAS_SOFT_PENALTY | LG_FLAG_LOG_ONLY |
+                   LG_FLAG_HAS_CONDITIONALS | LG_FLAG_HAS_RECOVERY)) != 0u) {
         return LG_ERR_CORRUPT_BOUNDS;
     }
 
@@ -291,12 +363,91 @@ LG_API lg_status_t lg_guard_init_from_memory(
     out_view->eos_token_id = eos_id;
     out_view->on_dead_end = (flags & LG_FLAG_DEAD_END_UNMASK) ? LG_DEAD_END_UNMASK : LG_DEAD_END_EOS;
     out_view->allow_opt_out = (flags & LG_FLAG_ALLOW_OPT_OUT) != 0u;
+    out_view->log_only = (flags & LG_FLAG_LOG_ONLY) != 0u;
+
+    if ((flags & LG_FLAG_HAS_ENTROPY) != 0u) {
+        uint32_t win = lg_read_u32_le(base + 136);
+        if (win < 1u || win > LG_MAX_ENTROPY_WINDOW) {
+            return LG_ERR_CORRUPT_BOUNDS;
+        }
+        out_view->entropy_enabled = true;
+        out_view->max_entropy_nats = lg_read_f32_le(base + 128);
+        out_view->entropy_unit = lg_read_u32_le(base + 132);
+        out_view->entropy_window = win;
+        out_view->entropy_min_tokens = lg_read_u32_le(base + 140);
+    }
+    if ((flags & LG_FLAG_HAS_SOFT_PENALTY) != 0u) {
+        out_view->soft_penalty = lg_read_f32_le(base + 144);
+    }
 
     out_view->delta = (const int32_t *)(base + off_delta);
     out_view->accept = (const uint8_t *)(base + off_accept);
     out_view->tok_offsets = (const int32_t *)(base + off_tok_off);
     out_view->tok_bytes = (const uint8_t *)(base + off_tok_bytes);
     out_view->ban_bits = (const uint32_t *)(base + off_ban_bits);
+
+    if ((flags & LG_FLAG_HAS_CHOREO) != 0u) {
+        uint64_t cur = (off_ban_bits + sz_ban_bits + 63u) & ~63ull;
+        uint32_t magic, num_rules, r;
+        if (cur + 8u > total_bytes) {
+            return LG_ERR_CORRUPT_BOUNDS;
+        }
+        magic = lg_read_u32_le(base + cur);
+        num_rules = lg_read_u32_le(base + cur + 4u);
+        cur += 8u;
+        if (magic != LG_CHOREO_MAGIC || num_rules > LG_MAX_CHOREO_RULES) {
+            return LG_ERR_CORRUPT_BOUNDS;
+        }
+        out_view->num_choreo_rules = num_rules;
+        for (r = 0; r < num_rules; ++r) {
+            uint32_t scope, id_len, copy_len;
+            int32_t sp, p_start, sb, b_start;
+            uint64_t sz_pd, sz_pa, sz_bd, sz_ba, sz_bb;
+            lg_choreo_rule_view_t *rv = &out_view->choreo_rules[r];
+            if (cur + 24u > total_bytes) {
+                return LG_ERR_CORRUPT_BOUNDS;
+            }
+            scope = lg_read_u32_le(base + cur);
+            sp = lg_read_i32_le(base + cur + 4u);
+            p_start = lg_read_i32_le(base + cur + 8u);
+            sb = lg_read_i32_le(base + cur + 12u);
+            b_start = lg_read_i32_le(base + cur + 16u);
+            id_len = lg_read_u32_le(base + cur + 20u);
+            cur += 24u;
+            if (sp < 1 || sb < 1 || p_start < 0 || p_start >= sp || b_start < 0 || b_start >= sb) {
+                return LG_ERR_CORRUPT_BOUNDS;
+            }
+            if (cur + id_len > total_bytes) {
+                return LG_ERR_CORRUPT_BOUNDS;
+            }
+            copy_len = (id_len < 63u) ? id_len : 63u;
+            memcpy(rv->id, base + cur, copy_len);
+            rv->id[copy_len] = '\0';
+            cur = (cur + id_len + 3u) & ~3ull;
+
+            sz_pd = (uint64_t)sp * 256u * sizeof(int32_t);
+            sz_pa = ((uint64_t)sp + 3u) & ~3ull;
+            sz_bd = (uint64_t)sb * 256u * sizeof(int32_t);
+            sz_ba = ((uint64_t)sb + 3u) & ~3ull;
+            sz_bb = (uint64_t)sb * (uint64_t)W * sizeof(uint32_t);
+            if (cur + sz_pd + sz_pa + sz_bd + sz_ba + sz_bb > total_bytes) {
+                return LG_ERR_CORRUPT_BOUNDS;
+            }
+            rv->scope = scope;
+            rv->prior_num_states = sp;
+            rv->prior_start_text = p_start;
+            rv->prior_delta = (const int32_t *)(base + cur);
+            cur += sz_pd;
+            rv->prior_accept = (const uint8_t *)(base + cur);
+            cur += sz_pa;
+            rv->block_num_states = sb;
+            rv->block_start_text = b_start;
+            rv->block_delta = (const int32_t *)(base + cur);
+            cur += sz_bd + sz_ba;
+            rv->block_ban_bits = (const uint32_t *)(base + cur);
+            cur += sz_bb;
+        }
+    }
 
     if (verify_tables) {
         int32_t i;
@@ -335,11 +486,148 @@ LG_API lg_status_t lg_guard_init_from_memory(
 }
 
 LG_API void lg_stream_reset(lg_stream_t *stream, const lg_guard_view_t *guard) {
+    uint32_t r;
+    if (stream == NULL || guard == NULL) {
+        return;
+    }
+    memset(stream, 0, sizeof(*stream));
+    stream->state = guard->start_text;
+    for (r = 0; r < guard->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+        stream->choreo_prior_states[r] = guard->choreo_rules[r].prior_start_text;
+        stream->choreo_block_states[r] = guard->choreo_rules[r].block_start_text;
+    }
+}
+
+LG_API void lg_stream_reset_turn(lg_stream_t *stream, const lg_guard_view_t *guard) {
+    uint32_t r;
     if (stream == NULL || guard == NULL) {
         return;
     }
     stream->state = guard->start_text;
-    stream->dead_end_count = 0;
+    stream->entropy_head = 0;
+    stream->entropy_count = 0;
+    stream->entropy_total_seen = 0;
+    stream->last_entropy_nats = 0.0f;
+    stream->rolling_entropy_nats = 0.0f;
+    stream->entropy_tripped = false;
+    for (r = 0; r < guard->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+        stream->choreo_prior_states[r] = guard->choreo_rules[r].prior_start_text;
+        stream->choreo_block_states[r] = guard->choreo_rules[r].block_start_text;
+    }
+}
+
+LG_API bool lg_unlock_rule(const lg_guard_view_t *guard, lg_stream_t *stream, const char *rule_id) {
+    uint32_t r;
+    if (guard == NULL || stream == NULL || rule_id == NULL) {
+        return false;
+    }
+    for (r = 0; r < guard->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+        if (strcmp(guard->choreo_rules[r].id, rule_id) == 0) {
+            stream->choreo_latches |= (1u << r);
+            return true;
+        }
+    }
+    return false;
+}
+
+LG_API bool lg_lock_rule(const lg_guard_view_t *guard, lg_stream_t *stream, const char *rule_id) {
+    uint32_t r;
+    if (guard == NULL || stream == NULL || rule_id == NULL) {
+        return false;
+    }
+    for (r = 0; r < guard->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+        if (strcmp(guard->choreo_rules[r].id, rule_id) == 0) {
+            stream->choreo_latches &= ~(1u << r);
+            return true;
+        }
+    }
+    return false;
+}
+
+LG_API bool lg_is_rule_unlocked(const lg_guard_view_t *guard, const lg_stream_t *stream, const char *rule_id) {
+    uint32_t r;
+    if (guard == NULL || stream == NULL || rule_id == NULL) {
+        return false;
+    }
+    for (r = 0; r < guard->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+        if (strcmp(guard->choreo_rules[r].id, rule_id) == 0) {
+            return ((stream->choreo_latches >> r) & 1u) != 0u;
+        }
+    }
+    return false;
+}
+
+static inline void lg_advance_choreo_bytes(
+    const lg_guard_view_t *guard,
+    lg_stream_t *stream,
+    const uint8_t *bytes,
+    int32_t b_start,
+    int32_t b_end,
+    bool is_prompt
+) {
+    uint32_t r;
+    int32_t idx;
+    for (r = 0; r < guard->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+        const lg_choreo_rule_view_t *rule = &guard->choreo_rules[r];
+        if (((stream->choreo_latches >> r) & 1u) != 0u) {
+            continue;
+        }
+        if (rule->scope == LG_CHOREO_SCOPE_EXTERNAL) {
+            if (!is_prompt) {
+                int32_t qb = stream->choreo_block_states[r];
+                for (idx = b_start; idx < b_end; ++idx) {
+                    qb = rule->block_delta[(size_t)qb * 256u + (size_t)bytes[idx]];
+                }
+                stream->choreo_block_states[r] = qb;
+            }
+            continue;
+        }
+        if (is_prompt && rule->scope != LG_CHOREO_SCOPE_PROMPT_AND_OUTPUT) {
+            continue;
+        }
+        {
+            int32_t qp = stream->choreo_prior_states[r];
+            for (idx = b_start; idx < b_end; ++idx) {
+                qp = rule->prior_delta[(size_t)qp * 256u + (size_t)bytes[idx]];
+                if (rule->prior_accept[qp] != 0u) {
+                    stream->choreo_latches |= (1u << r);
+                    break;
+                }
+            }
+            stream->choreo_prior_states[r] = qp;
+        }
+        if (!is_prompt && (((stream->choreo_latches >> r) & 1u) == 0u)) {
+            int32_t qb = stream->choreo_block_states[r];
+            for (idx = b_start; idx < b_end; ++idx) {
+                qb = rule->block_delta[(size_t)qb * 256u + (size_t)bytes[idx]];
+            }
+            stream->choreo_block_states[r] = qb;
+        }
+    }
+}
+
+LG_API void lg_accept_prompt_tokens(
+    const lg_guard_view_t *guard,
+    lg_stream_t *stream,
+    const int32_t *token_ids,
+    size_t count
+) {
+    size_t i;
+    if (guard == NULL || stream == NULL) {
+        return;
+    }
+    lg_stream_reset_turn(stream, guard);
+    if (token_ids == NULL || guard->num_choreo_rules == 0u) {
+        return;
+    }
+    for (i = 0; i < count; ++i) {
+        int32_t tid = token_ids[i];
+        if (tid >= 0 && tid < guard->vocab_size) {
+            int32_t b_start = guard->tok_offsets[tid];
+            int32_t b_end = guard->tok_offsets[tid + 1];
+            lg_advance_choreo_bytes(guard, stream, guard->tok_bytes, b_start, b_end, true);
+        }
+    }
 }
 
 LG_API void lg_accept_token(
@@ -349,6 +637,10 @@ LG_API void lg_accept_token(
 ) {
     int32_t q, b_start, b_end, idx;
     if (guard == NULL || stream == NULL) {
+        return;
+    }
+    if (guard->eos_token_id >= 0 && token_id == guard->eos_token_id) {
+        lg_stream_reset_turn(stream, guard);
         return;
     }
     if (token_id < 0 || token_id >= guard->vocab_size) {
@@ -365,6 +657,102 @@ LG_API void lg_accept_token(
         q = guard->delta[(size_t)q * 256u + (size_t)b];
     }
     stream->state = q;
+    if (guard->num_choreo_rules > 0u) {
+        lg_advance_choreo_bytes(guard, stream, guard->tok_bytes, b_start, b_end, false);
+    }
+}
+
+LG_API float lg_shannon_entropy_nats(const float *logits, size_t vocab_size) {
+    size_t i;
+    double max_l = -INFINITY;
+    double sum_exp = 0.0;
+    double sum_p_logp = 0.0;
+    if (logits == NULL || vocab_size == 0u) {
+        return 0.0f;
+    }
+    for (i = 0; i < vocab_size; ++i) {
+        double v = (double)logits[i];
+        if (isfinite(v) && v > max_l) {
+            max_l = v;
+        }
+    }
+    if (!isfinite(max_l)) {
+        return 0.0f;
+    }
+    for (i = 0; i < vocab_size; ++i) {
+        double v = (double)logits[i];
+        if (isfinite(v)) {
+            double e = exp(v - max_l);
+            sum_exp += e;
+        }
+    }
+    if (sum_exp <= 0.0 || !isfinite(sum_exp)) {
+        return 0.0f;
+    }
+    {
+        double log_z = log(sum_exp);
+        for (i = 0; i < vocab_size; ++i) {
+            double v = (double)logits[i];
+            if (isfinite(v)) {
+                double log_p = (v - max_l) - log_z;
+                double p = exp(log_p);
+                sum_p_logp += p * log_p;
+            }
+        }
+    }
+    {
+        double h = -sum_p_logp;
+        return (h > 0.0) ? (float)h : 0.0f;
+    }
+}
+
+LG_API bool lg_apply_entropy_f32(
+    const lg_guard_view_t *guard,
+    lg_stream_t *stream,
+    float *logits,
+    size_t vocab_size
+) {
+    float h;
+    uint32_t win, i;
+    double sum = 0.0;
+    if (guard == NULL || stream == NULL || logits == NULL || !guard->entropy_enabled) {
+        return false;
+    }
+    h = lg_shannon_entropy_nats(logits, vocab_size);
+    win = guard->entropy_window;
+    if (win < 1u) {
+        win = 1u;
+    }
+    if (win > LG_MAX_ENTROPY_WINDOW) {
+        win = LG_MAX_ENTROPY_WINDOW;
+    }
+    stream->last_entropy_nats = h;
+    stream->entropy_ring[stream->entropy_head] = h;
+    stream->entropy_head = (stream->entropy_head + 1u) % win;
+    if (stream->entropy_count < win) {
+        stream->entropy_count++;
+    }
+    stream->entropy_total_seen++;
+    for (i = 0; i < stream->entropy_count; ++i) {
+        sum += (double)stream->entropy_ring[i];
+    }
+    stream->rolling_entropy_nats = (float)(sum / (double)stream->entropy_count);
+
+    if (stream->entropy_total_seen >= guard->entropy_min_tokens &&
+        stream->entropy_count >= win &&
+        stream->rolling_entropy_nats > guard->max_entropy_nats) {
+        stream->entropy_tripped = true;
+        stream->entropy_trip_count++;
+        if (!guard->log_only && guard->eos_token_id >= 0 && (size_t)guard->eos_token_id < vocab_size) {
+            size_t k;
+            for (k = 0; k < vocab_size; ++k) {
+                logits[k] = -INFINITY;
+            }
+            logits[guard->eos_token_id] = 0.0f;
+        }
+        return true;
+    }
+    return false;
 }
 
 LG_API void lg_accept_tokens(
@@ -399,6 +787,12 @@ LG_API size_t lg_apply_dense_f32(
     size_t saved_len = 0;
 
     if (guard == NULL || stream == NULL || logits == NULL) {
+        return 0;
+    }
+    if (guard->log_only) {
+        if (guard->entropy_enabled) {
+            (void)lg_apply_entropy_f32(guard, stream, logits, vocab_size);
+        }
         return 0;
     }
     q = stream->state;
@@ -455,11 +849,58 @@ LG_API size_t lg_apply_dense_f32(
         }
     }
 
+    /* Apply locked v0.3 require_prior conditional ban masks. */
+    {
+        uint32_t r;
+        for (r = 0; r < guard->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
+            const lg_choreo_rule_view_t *rule = &guard->choreo_rules[r];
+            int32_t qb;
+            const uint32_t *rbits;
+            if (((stream->choreo_latches >> r) & 1u) != 0u) {
+                continue;
+            }
+            qb = stream->choreo_block_states[r];
+            if (qb < 0 || qb >= rule->block_num_states) {
+                continue;
+            }
+            rbits = rule->block_ban_bits + (size_t)qb * (size_t)guard->num_words;
+            for (w = 0; w < W; ++w) {
+                uint32_t word = rbits[w];
+                int32_t base;
+                if (word == 0u) {
+                    continue;
+                }
+                base = w << 5;
+                while (word != 0u) {
+                    int bit = lg_ctz32(word);
+                    int32_t tid = base + bit;
+                    if (tid < V) {
+                        float old_v = logits[tid];
+                        if (need_unmask_backup && old_v > neg_inf) {
+                            lg_saved_logit_t *dst = (heap_saved != NULL) ? heap_saved : stack_saved;
+                            if (saved_len < saved_cap) {
+                                dst[saved_len].tid = tid;
+                                dst[saved_len].val = old_v;
+                                saved_len++;
+                            }
+                        }
+                        logits[tid] = neg_inf;
+                        masked++;
+                    }
+                    word &= (word - 1u);
+                }
+            }
+        }
+    }
+
     /* O(1) dead-end check fast path: EOS is never banned by ByteLatch (ADR-007). */
     if (guard->eos_token_id >= 0 && guard->eos_token_id < V &&
         logits[guard->eos_token_id] > neg_inf) {
         if (heap_saved != NULL) {
             free(heap_saved);
+        }
+        if (guard->entropy_enabled) {
+            (void)lg_apply_entropy_f32(guard, stream, logits, (size_t)V);
         }
         return masked;
     }
@@ -493,6 +934,9 @@ LG_API size_t lg_apply_dense_f32(
     if (heap_saved != NULL) {
         free(heap_saved);
     }
+    if (guard->entropy_enabled) {
+        (void)lg_apply_entropy_f32(guard, stream, logits, (size_t)V);
+    }
     return masked;
 }
 
@@ -516,8 +960,8 @@ LG_API void lg_apply_dense_batch_f32(
         if (q < 0 || q >= guard->num_states) {
             continue;
         }
+        lg_stream_reset(&tmp, guard);
         tmp.state = q;
-        tmp.dead_end_count = 0;
         (void)lg_apply_dense_f32(guard, &tmp, logits + r * row_stride, vocab_size);
         total_dead += tmp.dead_end_count;
     }

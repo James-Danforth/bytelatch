@@ -505,3 +505,97 @@ def test_v05_prefix_depth_soft_penalty_and_choreo(tmp_path: Path) -> None:
     assert logits2[by_b[b"pass"]] == 10.0
     assert logits2[by_b[b"password"]] == 10.0
     assert logits2[by_b[b"DROP"]] < 10.0  # base block still penalized
+
+
+def test_regex_patterns_and_word_boundary_right_both() -> None:
+    from bytelatch._rust import explain_policy_yaml
+
+    yml = (
+        'version: "0.6"\n'
+        "block:\n"
+        '  words: ["rm"]\n'
+        '  patterns: ["sk-[a-z0-9]{4}"]\n'
+        "  case_sensitive: false\n"
+        "  word_boundary: both\n"
+        "require_prior:\n"
+        "  - id: auth_wire\n"
+        '    prior: "AUTH_OK"\n'
+        '    block_patterns: ["wire_[0-9]{3}"]\n'
+        "    scope: output\n"
+    )
+    assert contains_banned_text(yml, "please run rm -rf")
+    assert not contains_banned_text(yml, "please run rmdir")
+    assert not contains_banned_text(yml, "please fill form ")
+    assert contains_banned_text(yml, "token=sk-ab12!")
+    assert not contains_banned_text(yml, "token=sk-ab123")
+
+    diag = explain_policy_yaml(yml, "AUTH_OK token=sk-ab12! wire_999")
+    assert diag["matched"] is True
+    assert any(p["is_regex"] and p["source"] == "sk-[a-z0-9]{4}" for p in diag["matched_patterns"])
+    assert len(diag["require_prior"]) == 1
+    assert diag["require_prior"][0]["id"] == "auth_wire"
+    assert diag["require_prior"][0]["prior_matched"] is True
+    assert diag["require_prior"][0]["block_matched"] is True
+
+
+def test_cli_explain_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import json
+
+    from bytelatch.cli import main
+
+    pol = tmp_path / "guard.yml"
+    pol.write_text(
+        'version: "0.6"\n'
+        "block:\n"
+        '  words: ["DROP TABLE"]\n'
+        '  patterns: ["AKIA[0-9A-Z]{4}"]\n',
+        encoding="utf-8",
+    )
+    rc = main(["explain", str(pol), "--text", "key AKIA1234", "--json"])
+    assert rc == 1
+    out = json.loads(capsys.readouterr().out)
+    assert out["matched"] is True
+    assert out["matched_patterns"] == [{"source": "AKIA[0-9A-Z]{4}", "is_regex": True}]
+
+
+def test_telemetry_policy_config_and_audit_context(tmp_path: Path) -> None:
+    import json
+
+    offsets, raw, v_sz, by_b = _make_bpe_csr()
+    audit_file = tmp_path / "policy_audit.jsonl"
+    yml = (
+        'version: "0.6"\n'
+        "block:\n"
+        '  words: ["password"]\n'
+        "telemetry:\n"
+        "  log_level: warning\n"
+        "  export_interval_ms: 25\n"
+        f'  file_path: "{audit_file.as_posix()}"\n'
+        "  otel:\n"
+        "    enabled: false\n"
+        '    service_name: "bytelatch-test"\n'
+    )
+    guard = RustGuard.from_yaml_and_vocab(yml, offsets, raw, vocab_size=v_sz, eos_token_id=0)
+    assert len(guard.policy_sha256_16) == 32
+    assert guard.telemetry_config["log_level"] == "warning"
+    assert guard.telemetry_config["export_interval_ms"] == 25
+    assert guard.telemetry_config["otel_service_name"] == "bytelatch-test"
+
+    sess = GuardSession(guard, num_streams=1)
+    exporter = sess.enable_telemetry()
+    exporter.set_audit_context(trace_id="tr-123", tenant_id="acme")
+    try:
+        logits = np.zeros((v_sz,), dtype=np.float32)
+        logits[by_b[b"password"]] = 12.0
+        sess.apply(logits)
+        exporter.emit_external_event("entropy_trip", {"source": "gpu_triton"})
+        sess.flush_telemetry()
+
+        lines = [json.loads(ln) for ln in audit_file.read_text(encoding="utf-8").splitlines()]
+        assert len(lines) == 2
+        for rec in lines:
+            assert rec["policy_sha256_16"] == guard.policy_sha256_16
+            assert rec["trace_id"] == "tr-123"
+            assert rec["tenant_id"] == "acme"
+    finally:
+        sess.close()

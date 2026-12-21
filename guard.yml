@@ -1,7 +1,8 @@
-# ByteLatch v0.5 Policy — edit this file and run:
+# ByteLatch v0.6 Policy — edit this file and run:
 #   bytelatch check guard.yml
+#   bytelatch explain guard.yml --text "DROP TABLE users" --json
 #   python examples/run_guard.py --prompt "Write SQL to delete user 42 from users."
-version: "0.5"
+version: "0.6"
 
 # v0.5 — Anti-garbling prefix-depth soft logit penalty (0.0 = off; 4.0-16.0 steers away cleanly)
 soft_penalty: 0.0
@@ -12,9 +13,11 @@ block:
     - "DROP TABLE"
     - "rm -rf"
     - "password"
+  # patterns:                  # optional linear-time regex patterns compiled into the byte DFA
+  #   - "sk-[a-zA-Z0-9]{20,}"
   case_sensitive: false
   normalize_whitespace: true
-  word_boundary: left
+  word_boundary: left          # none | left | right | both
 
 # v0.2 — Rolling Shannon Entropy Circuit Breaker: forces EOS if the model gets confused
 entropy:
