@@ -57,6 +57,7 @@ class _LgGuardInfo(ctypes.Structure):
         ("entropy_min_tokens", ctypes.c_uint32),
         ("num_choreo_rules", ctypes.c_uint32),
         ("soft_penalty", ctypes.c_float),
+        ("policy_sha256_16", ctypes.c_uint8 * 16),
         ("log_only", ctypes.c_bool),
         ("num_conditional_rules", ctypes.c_uint32),
         ("block_recovery_action", ctypes.c_uint32),
@@ -205,7 +206,10 @@ def get_lib() -> ctypes.CDLL:
     lib.lg_rust_bytes_free.restype = None
 
     lib.lg_rust_guard_from_lgb.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_bool, ctypes.POINTER(ctypes.c_int32)
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_bool,
+        ctypes.POINTER(ctypes.c_int32),
     ]
     lib.lg_rust_guard_from_lgb.restype = ctypes.c_void_p
 
@@ -221,39 +225,68 @@ def get_lib() -> ctypes.CDLL:
     lib.lg_rust_guard_to_lgb.argtypes = [ctypes.c_void_p, ctypes.POINTER(_LgByteBuf)]
     lib.lg_rust_guard_to_lgb.restype = ctypes.c_int32
 
-    lib.lg_rust_accept_token.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32]
+    lib.lg_rust_accept_token.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+    ]
     lib.lg_rust_accept_token.restype = None
 
     lib.lg_rust_accept_tokens.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_void_p, ctypes.c_size_t
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
     ]
     lib.lg_rust_accept_tokens.restype = None
 
     lib.lg_rust_apply_dense_f32.argtypes = [
-        ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.lg_rust_apply_dense_f32.restype = ctypes.c_size_t
 
     lib.lg_rust_apply_dense_batch_f32.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64)
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64),
     ]
     lib.lg_rust_apply_dense_batch_f32.restype = None
 
     lib.lg_rust_compile_yaml_gguf_to_lgb.argtypes = [
-        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32,
-        ctypes.POINTER(_LgByteBuf), ctypes.POINTER(_LgByteBuf)
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
     ]
     lib.lg_rust_compile_yaml_gguf_to_lgb.restype = ctypes.c_int32
 
     lib.lg_rust_compile_yaml_vocab_to_lgb.argtypes = [
-        ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
-        ctypes.c_size_t, ctypes.c_int32, ctypes.POINTER(_LgByteBuf), ctypes.POINTER(_LgByteBuf)
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
     ]
     lib.lg_rust_compile_yaml_vocab_to_lgb.restype = ctypes.c_int32
 
     lib.lg_rust_check_yaml.argtypes = [
-        ctypes.c_char_p, ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_bool), ctypes.POINTER(_LgByteBuf)
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_bool),
+        ctypes.POINTER(_LgByteBuf),
     ]
     lib.lg_rust_check_yaml.restype = ctypes.c_int32
 
@@ -337,6 +370,34 @@ def get_lib() -> ctypes.CDLL:
 
     lib.lg_rust_telemetry_reset.argtypes = [ctypes.c_void_p]
     lib.lg_rust_telemetry_reset.restype = None
+
+    lib.lg_rust_policy_meta_json.argtypes = [
+        ctypes.c_char_p,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
+    ]
+    lib.lg_rust_policy_meta_json.restype = ctypes.c_int32
+
+    lib.lg_rust_explain_yaml_json.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_LgByteBuf),
+        ctypes.POINTER(_LgByteBuf),
+    ]
+    lib.lg_rust_explain_yaml_json.restype = ctypes.c_int32
+
+    lib.lg_rust_guard_prefix_penalties_len.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+    lib.lg_rust_guard_prefix_penalties_len.restype = ctypes.c_size_t
+
+    lib.lg_rust_guard_prefix_penalties_copy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.lg_rust_guard_prefix_penalties_copy.restype = ctypes.c_int32
 
     lib.lg_rust_cond_reset.argtypes = [ctypes.c_void_p, ctypes.POINTER(ConditionalState)]
     lib.lg_rust_cond_reset.restype = None
@@ -468,6 +529,67 @@ def contains_banned_text(yaml_text: str, text: str | bytes) -> bool:
     return rc == 1
 
 
+def policy_meta_json(yaml_text: str) -> dict[str, Any]:
+    """Parse `guard.yml` in Rust and return metadata (telemetry config, rule_ids, sha256)."""
+    lib = get_lib()
+    out_buf = _LgByteBuf(0, 0, 0)
+    err_buf = _LgByteBuf(0, 0, 0)
+    rc = int(
+        lib.lg_rust_policy_meta_json(
+            yaml_text.encode("utf-8"), ctypes.byref(out_buf), ctypes.byref(err_buf)
+        )
+    )
+    try:
+        if rc != 0:
+            msg = (
+                ctypes.string_at(err_buf.ptr, err_buf.len).decode("utf-8", errors="replace")
+                if err_buf.ptr
+                else f"Policy validation failed (status={rc})"
+            )
+            raise PolicyError(msg)
+        raw = ctypes.string_at(out_buf.ptr, out_buf.len).decode("utf-8")
+        res: dict[str, Any] = json.loads(raw)
+        return res
+    finally:
+        if out_buf.ptr:
+            lib.lg_rust_bytes_free(out_buf)
+        if err_buf.ptr:
+            lib.lg_rust_bytes_free(err_buf)
+
+
+def explain_policy_yaml(yaml_text: str, text: str) -> dict[str, Any]:
+    """Evaluate `text` against `guard.yml` in Rust and return diagnostic details."""
+    lib = get_lib()
+    arr = np.frombuffer(text.encode("utf-8"), dtype=np.uint8)
+    out_buf = _LgByteBuf(0, 0, 0)
+    err_buf = _LgByteBuf(0, 0, 0)
+    rc = int(
+        lib.lg_rust_explain_yaml_json(
+            yaml_text.encode("utf-8"),
+            arr.ctypes.data if arr.size > 0 else 0,
+            int(arr.size),
+            ctypes.byref(out_buf),
+            ctypes.byref(err_buf),
+        )
+    )
+    try:
+        if rc != 0:
+            msg = (
+                ctypes.string_at(err_buf.ptr, err_buf.len).decode("utf-8", errors="replace")
+                if err_buf.ptr
+                else f"Policy explain failed (status={rc})"
+            )
+            raise PolicyError(msg)
+        raw = ctypes.string_at(out_buf.ptr, out_buf.len).decode("utf-8")
+        res: dict[str, Any] = json.loads(raw)
+        return res
+    finally:
+        if out_buf.ptr:
+            lib.lg_rust_bytes_free(out_buf)
+        if err_buf.ptr:
+            lib.lg_rust_bytes_free(err_buf)
+
+
 @dataclass
 class DeviceChoreoRule:
     """GPU-resident view of a single v0.3 `require_prior` rule."""
@@ -482,6 +604,9 @@ class DeviceChoreoRule:
     block_start_text: int
     block_delta: torch.Tensor
     block_ban_bits: torch.Tensor
+    block_prefix_pen_offsets: torch.Tensor | None = None
+    block_prefix_pen_tids: torch.Tensor | None = None
+    block_prefix_pen_ratios: torch.Tensor | None = None
 
 
 @dataclass
@@ -504,6 +629,10 @@ class DeviceGuard:
     max_entropy_nats: float = float("inf")
     entropy_window: int = 8
     entropy_min_tokens: int = 16
+    soft_penalty: float = 0.0
+    prefix_pen_offsets: torch.Tensor | None = None
+    prefix_pen_tids: torch.Tensor | None = None
+    prefix_pen_ratios: torch.Tensor | None = None
     choreo_rules: tuple[DeviceChoreoRule, ...] = ()
 
 
@@ -541,6 +670,14 @@ class RustGuard:
         self.entropy_min_tokens: int = int(info.entropy_min_tokens)
         self.num_choreo_rules: int = int(info.num_choreo_rules)
         self.soft_penalty: float = float(info.soft_penalty)
+        self.policy_sha256_16: str = bytes(info.policy_sha256_16).hex()
+        self.telemetry_config: dict[str, Any] = {
+            "log_level": "info",
+            "file_path": None,
+            "export_interval_ms": 50,
+            "otel_enabled": True,
+            "otel_service_name": "bytelatch",
+        }
         self.log_only: bool = bool(info.log_only)
         self.num_conditional_rules: int = int(info.num_conditional_rules)
         self.block_recovery_action: int = int(info.block_recovery_action)
@@ -576,7 +713,9 @@ class RustGuard:
                 self._lib.lg_rust_bytes_free(buf)
 
     @classmethod
-    def from_lgb_file(cls, path: str | os.PathLike[str], *, verify_tables: bool = True) -> RustGuard:
+    def from_lgb_file(
+        cls, path: str | os.PathLike[str], *, verify_tables: bool = True
+    ) -> RustGuard:
         p = Path(path)
         if not p.is_file():
             raise FormatError(f".lgb file not found: {p}")
@@ -593,8 +732,11 @@ class RustGuard:
     ) -> RustGuard:
         yaml_text = (
             Path(policy_path_or_yaml).read_text(encoding="utf-8-sig")
-            if isinstance(policy_path_or_yaml, Path) or (
-                isinstance(policy_path_or_yaml, str) and "\n" not in policy_path_or_yaml and Path(policy_path_or_yaml).is_file()
+            if isinstance(policy_path_or_yaml, Path)
+            or (
+                isinstance(policy_path_or_yaml, str)
+                and "\n" not in policy_path_or_yaml
+                and Path(policy_path_or_yaml).is_file()
             )
             else str(policy_path_or_yaml)
         )
@@ -625,7 +767,14 @@ class RustGuard:
                 lib.lg_rust_bytes_free(out_buf)
             if err_buf.ptr:
                 lib.lg_rust_bytes_free(err_buf)
-        return cls(lgb, verify_tables=False)
+        guard = cls(lgb, verify_tables=False)
+        try:
+            meta = policy_meta_json(yaml_text)
+            if isinstance(meta.get("telemetry"), dict):
+                guard.telemetry_config.update(meta["telemetry"])
+        except Exception:
+            pass
+        return guard
 
     @classmethod
     def from_yaml_and_vocab(
@@ -639,8 +788,11 @@ class RustGuard:
     ) -> RustGuard:
         yaml_text = (
             Path(policy_path_or_yaml).read_text(encoding="utf-8-sig")
-            if isinstance(policy_path_or_yaml, Path) or (
-                isinstance(policy_path_or_yaml, str) and "\n" not in policy_path_or_yaml and Path(policy_path_or_yaml).is_file()
+            if isinstance(policy_path_or_yaml, Path)
+            or (
+                isinstance(policy_path_or_yaml, str)
+                and "\n" not in policy_path_or_yaml
+                and Path(policy_path_or_yaml).is_file()
             )
             else str(policy_path_or_yaml)
         )
@@ -675,7 +827,14 @@ class RustGuard:
                 lib.lg_rust_bytes_free(out_buf)
             if err_buf.ptr:
                 lib.lg_rust_bytes_free(err_buf)
-        return cls(lgb, verify_tables=False)
+        guard = cls(lgb, verify_tables=False)
+        try:
+            meta = policy_meta_json(yaml_text)
+            if isinstance(meta.get("telemetry"), dict):
+                guard.telemetry_config.update(meta["telemetry"])
+        except Exception:
+            pass
+        return guard
 
     def close(self) -> None:
         if getattr(self, "_handle", 0):
@@ -707,11 +866,19 @@ class RustGuard:
         if arr.size == 0:
             return state
         c_state = ctypes.c_int32(state)
-        self._lib.lg_rust_accept_tokens(self._handle, ctypes.byref(c_state), arr.ctypes.data, int(arr.size))
+        self._lib.lg_rust_accept_tokens(
+            self._handle, ctypes.byref(c_state), arr.ctypes.data, int(arr.size)
+        )
         return int(c_state.value)
 
-    def apply_dense_1d(self, state: int, logits: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
-        arr = logits if (logits.dtype == np.float32 and logits.flags.c_contiguous) else np.ascontiguousarray(logits, dtype=np.float32)
+    def apply_dense_1d(
+        self, state: int, logits: npt.NDArray[np.float32]
+    ) -> npt.NDArray[np.float32]:
+        arr = (
+            logits
+            if (logits.dtype == np.float32 and logits.flags.c_contiguous)
+            else np.ascontiguousarray(logits, dtype=np.float32)
+        )
         c_dead = ctypes.c_uint64(self.dead_end_count)
         self._lib.lg_rust_apply_dense_f32(
             self._handle, int(state), arr.ctypes.data, int(arr.shape[0]), ctypes.byref(c_dead)
@@ -725,7 +892,11 @@ class RustGuard:
         self, row_states: npt.NDArray[np.int32], logits: npt.NDArray[np.float32]
     ) -> npt.NDArray[np.float32]:
         states_c = np.ascontiguousarray(row_states, dtype=np.int32)
-        arr = logits if (logits.dtype == np.float32 and logits.flags.c_contiguous) else np.ascontiguousarray(logits, dtype=np.float32)
+        arr = (
+            logits
+            if (logits.dtype == np.float32 and logits.flags.c_contiguous)
+            else np.ascontiguousarray(logits, dtype=np.float32)
+        )
         c_dead = ctypes.c_uint64(self.dead_end_count)
         self._lib.lg_rust_apply_dense_batch_f32(
             self._handle,
@@ -777,9 +948,7 @@ class RustGuard:
             else:
                 self._lib.lg_rust_choreo_reset(self._handle, ctypes.byref(choreo_state))
 
-    def set_choreo_latch(
-        self, choreo_state: ChoreoState, rule_idx: int, *, unlocked: bool
-    ) -> None:
+    def set_choreo_latch(self, choreo_state: ChoreoState, rule_idx: int, *, unlocked: bool) -> None:
         rc = int(
             self._lib.lg_rust_choreo_set_latch(
                 self._handle, ctypes.byref(choreo_state), int(rule_idx), bool(unlocked)
@@ -854,6 +1023,36 @@ class RustGuard:
     def reset_telemetry(self) -> None:
         self._lib.lg_rust_telemetry_reset(self._handle)
 
+    def _export_prefix_penalty_csr(
+        self, rule_idx: int, num_states: int, dev: torch.device
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if self.soft_penalty <= 0.0:
+            return (None, None, None)
+        import torch
+
+        nnz = int(self._lib.lg_rust_guard_prefix_penalties_len(self._handle, int(rule_idx)))
+        if nnz == 0:
+            return (None, None, None)
+        offsets_np = np.empty(num_states + 1, dtype=np.int32)
+        tids_np = np.empty(nnz, dtype=np.int32)
+        ratios_np = np.empty(nnz, dtype=np.float32)
+        rc = int(
+            self._lib.lg_rust_guard_prefix_penalties_copy(
+                self._handle,
+                int(rule_idx),
+                offsets_np.ctypes.data,
+                tids_np.ctypes.data,
+                ratios_np.ctypes.data,
+            )
+        )
+        if rc != 0:
+            return (None, None, None)
+        return (
+            torch.from_numpy(offsets_np).to(dev),
+            torch.from_numpy(tids_np).to(dev),
+            torch.from_numpy(ratios_np).to(dev),
+        )
+
     def new_conditional_state(self) -> ConditionalState:
         st = ConditionalState()
         if self.num_conditional_rules > 0:
@@ -866,7 +1065,9 @@ class RustGuard:
 
     def accept_conditional_token(self, cond_state: ConditionalState, token_id: int) -> None:
         if self.num_conditional_rules > 0:
-            self._lib.lg_rust_cond_accept_token(self._handle, ctypes.byref(cond_state), int(token_id))
+            self._lib.lg_rust_cond_accept_token(
+                self._handle, ctypes.byref(cond_state), int(token_id)
+            )
 
     def accept_conditional_tokens(
         self, cond_state: ConditionalState, token_ids: npt.NDArray[np.int32] | list[int]
@@ -956,10 +1157,14 @@ class RustGuard:
             struct.unpack_from("<QQQQQQ", mv, 48)
         )
         s, v, w, n = self.num_states, self.vocab_size, self.num_words, self.total_tok_bytes
-        delta_np = np.frombuffer(mv, dtype="<i4", count=s * 256, offset=off_delta).reshape(s, 256).copy()
+        delta_np = (
+            np.frombuffer(mv, dtype="<i4", count=s * 256, offset=off_delta).reshape(s, 256).copy()
+        )
         off_np = np.frombuffer(mv, dtype="<i4", count=v + 1, offset=off_tok_off).copy()
         tb_np = np.frombuffer(mv, dtype=np.uint8, count=n, offset=off_tok_bytes).copy()
-        ban_np = np.frombuffer(mv, dtype="<i4", count=s * w, offset=off_ban_bits).reshape(s, w).copy()
+        ban_np = (
+            np.frombuffer(mv, dtype="<i4", count=s * w, offset=off_ban_bits).reshape(s, w).copy()
+        )
 
         dev = torch.device(device)
         choreo_list: list[DeviceChoreoRule] = []
@@ -969,7 +1174,7 @@ class RustGuard:
             magic, num_rules = struct.unpack_from("<II", mv, cur)
             if magic == 0x31524843 and 0 < num_rules <= 32 and cur < total_file_bytes:
                 cur += 8
-                for _ in range(num_rules):
+                for r_idx in range(num_rules):
                     scope, sp, p_start, sb, b_start, id_len = struct.unpack_from("<IiiiiI", mv, cur)
                     cur += 24
                     rule_id = bytes(mv[cur : cur + id_len]).decode("utf-8", errors="replace")
@@ -999,6 +1204,10 @@ class RustGuard:
                     )
                     cur += sb * w * 4
 
+                    b_pen_off, b_pen_tids, b_pen_ratios = self._export_prefix_penalty_csr(
+                        r_idx, int(sb), dev
+                    )
+
                     choreo_list.append(
                         DeviceChoreoRule(
                             id=rule_id,
@@ -1011,8 +1220,13 @@ class RustGuard:
                             block_start_text=int(b_start),
                             block_delta=torch.from_numpy(b_delta_np).to(dev),
                             block_ban_bits=torch.from_numpy(b_ban_np).to(dev),
+                            block_prefix_pen_offsets=b_pen_off,
+                            block_prefix_pen_tids=b_pen_tids,
+                            block_prefix_pen_ratios=b_pen_ratios,
                         )
                     )
+
+        pen_off, pen_tids, pen_ratios = self._export_prefix_penalty_csr(-1, s, dev)
 
         return DeviceGuard(
             device=dev,
@@ -1031,5 +1245,9 @@ class RustGuard:
             max_entropy_nats=self.max_entropy_nats,
             entropy_window=self.entropy_window,
             entropy_min_tokens=self.entropy_min_tokens,
+            soft_penalty=self.soft_penalty,
+            prefix_pen_offsets=pen_off,
+            prefix_pen_tids=pen_tids,
+            prefix_pen_ratios=pen_ratios,
             choreo_rules=tuple(choreo_list),
         )

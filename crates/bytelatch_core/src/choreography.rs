@@ -515,8 +515,8 @@ pub fn deserialize_choreo_section_with_len(
             return Err(());
         }
         let mut prior_delta = Vec::with_capacity(sp * 256);
-        for ch in data[cur..cur + p_delta_bytes].chunks_exact(4) {
-            prior_delta.push(i32::from_le_bytes(ch.try_into().unwrap()));
+        for ch in data[cur..cur + p_delta_bytes].as_chunks::<4>().0 {
+            prior_delta.push(i32::from_le_bytes(*ch));
         }
         cur += p_delta_bytes;
 
@@ -532,8 +532,8 @@ pub fn deserialize_choreo_section_with_len(
             return Err(());
         }
         let mut block_delta = Vec::with_capacity(sb * 256);
-        for ch in data[cur..cur + b_delta_bytes].chunks_exact(4) {
-            block_delta.push(i32::from_le_bytes(ch.try_into().unwrap()));
+        for ch in data[cur..cur + b_delta_bytes].as_chunks::<4>().0 {
+            block_delta.push(i32::from_le_bytes(*ch));
         }
         cur += b_delta_bytes;
 
@@ -552,8 +552,8 @@ pub fn deserialize_choreo_section_with_len(
             return Err(());
         }
         let mut block_ban_bits = Vec::with_capacity(sb * num_words);
-        for ch in data[cur..cur + b_ban_bytes].chunks_exact(4) {
-            block_ban_bits.push(u32::from_le_bytes(ch.try_into().unwrap()));
+        for ch in data[cur..cur + b_ban_bytes].as_chunks::<4>().0 {
+            block_ban_bits.push(u32::from_le_bytes(*ch));
         }
         cur += b_ban_bytes;
 

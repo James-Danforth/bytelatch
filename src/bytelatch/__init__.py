@@ -10,9 +10,9 @@ from __future__ import annotations
 import logging
 
 from bytelatch.errors import (
+    ByteLatchError,
     CompileError,
     FormatError,
-    ByteLatchError,
     PolicyError,
     VocabError,
 )
@@ -22,10 +22,10 @@ logging.getLogger("bytelatch").addHandler(logging.NullHandler())
 __version__ = "0.6.0"
 
 __all__ = [
-    "__version__",
+    "ByteLatchError",
     "CompileError",
     "FormatError",
-    "ByteLatchError",
     "PolicyError",
     "VocabError",
+    "__version__",
 ]

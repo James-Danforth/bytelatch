@@ -46,6 +46,13 @@ _UNLOCK_SOURCES: dict[int, str] = {
 }
 
 
+_LOG_LEVEL_MAP: dict[str, int] = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+}
+
+
 @dataclass(frozen=True)
 class TelemetryEvent:
     """Structured safety event drained from the Rust lock-free ring buffer."""
@@ -57,15 +64,25 @@ class TelemetryEvent:
     primary_id: int
     secondary_id: int
     detail: dict[str, Any]
+    policy_sha256_16: str | None = None
+    trace_id: str | None = None
+    tenant_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "seq": self.seq,
             "timestamp_ns": self.timestamp_ns,
             "event": self.kind,
             "stream_idx": self.stream_idx,
             **self.detail,
         }
+        if self.policy_sha256_16:
+            out["policy_sha256_16"] = self.policy_sha256_16
+        if self.trace_id:
+            out["trace_id"] = self.trace_id
+        if self.tenant_id:
+            out["tenant_id"] = self.tenant_id
+        return out
 
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), separators=(",", ":"))
@@ -95,16 +112,17 @@ class TelemetryCounters:
             "# HELP bytelatch_dead_ends_total Total dead-end fallback activations.",
             "# TYPE bytelatch_dead_ends_total counter",
             f"bytelatch_dead_ends_total {self.dead_ends_total}",
-            "# HELP bytelatch_entropy_trips_total Total rolling Shannon entropy circuit-breaker trips.",
+            "# HELP bytelatch_entropy_trips_total Total rolling entropy circuit-breaker trips.",
             "# TYPE bytelatch_entropy_trips_total counter",
             f"bytelatch_entropy_trips_total {self.entropy_trips_total}",
             "# HELP bytelatch_choreo_unlocks_total Total require_prior latch unlocks.",
             "# TYPE bytelatch_choreo_unlocks_total counter",
             f"bytelatch_choreo_unlocks_total {self.choreo_unlocks_total}",
-            "# HELP bytelatch_log_only_interventions_total Total log_only interventions logged without mutating logits.",
+            "# HELP bytelatch_log_only_interventions_total "
+            "Total log_only interventions logged without mutating logits.",
             "# TYPE bytelatch_log_only_interventions_total counter",
             f"bytelatch_log_only_interventions_total {self.log_only_interventions_total}",
-            "# HELP bytelatch_conditional_blocks_total Total conditional-context rule interventions.",
+            "# HELP bytelatch_conditional_blocks_total Total conditional-context interventions.",
             "# TYPE bytelatch_conditional_blocks_total counter",
             f"bytelatch_conditional_blocks_total {self.conditional_blocks_total}",
             "# HELP bytelatch_dropped_events_total Telemetry ring buffer overflow drops.",
@@ -114,7 +132,14 @@ class TelemetryCounters:
         return "\n".join(lines) + "\n"
 
 
-def _decode_event(raw: LgTelemetryEvent, rule_ids: tuple[str, ...]) -> TelemetryEvent:
+def _decode_event(
+    raw: LgTelemetryEvent,
+    rule_ids: tuple[str, ...],
+    *,
+    policy_sha256_16: str | None = None,
+    trace_id: str | None = None,
+    tenant_id: str | None = None,
+) -> TelemetryEvent:
     kind_code = int(raw.kind)
     kind = _KIND_NAMES.get(kind_code, f"unknown_{kind_code}")
     p_id = int(raw.primary_id)
@@ -145,6 +170,9 @@ def _decode_event(raw: LgTelemetryEvent, rule_ids: tuple[str, ...]) -> Telemetry
         primary_id=p_id,
         secondary_id=s_id,
         detail=detail,
+        policy_sha256_16=policy_sha256_16,
+        trace_id=trace_id,
+        tenant_id=tenant_id,
     )
 
 
@@ -167,32 +195,54 @@ class TelemetryExporter:
         self,
         guard: RustGuard,
         *,
-        interval_ms: int = 50,
-        log_level: int = logging.INFO,
+        interval_ms: int | None = None,
+        log_level: int | str | None = None,
         logger_name: str = "bytelatch",
         file_path: str | os.PathLike[str] | None = None,
-        otel_enabled: bool = True,
+        otel_enabled: bool | None = None,
+        otel_service_name: str | None = None,
+        trace_id: str | None = None,
+        tenant_id: str | None = None,
         on_event: Callable[[TelemetryEvent], None] | None = None,
         start_thread: bool = True,
     ) -> None:
+        cfg = getattr(guard, "telemetry_config", {}) or {}
+        eff_interval = int(
+            interval_ms if interval_ms is not None else cfg.get("export_interval_ms", 50)
+        )
+        if log_level is None:
+            raw_lvl = str(cfg.get("log_level", "info")).lower()
+            eff_log_level = _LOG_LEVEL_MAP.get(raw_lvl, logging.INFO)
+        elif isinstance(log_level, str):
+            eff_log_level = _LOG_LEVEL_MAP.get(log_level.lower(), logging.INFO)
+        else:
+            eff_log_level = int(log_level)
+        eff_file = file_path if file_path is not None else cfg.get("file_path")
+        eff_otel = bool(otel_enabled if otel_enabled is not None else cfg.get("otel_enabled", True))
+        eff_service = str(otel_service_name or cfg.get("otel_service_name") or "bytelatch")
+
         self._guard = guard
-        self._interval_s = max(0.005, float(interval_ms) / 1000.0)
-        self._log_level = int(log_level)
+        self._interval_s = max(0.005, float(eff_interval) / 1000.0)
+        self._log_level = eff_log_level
         self._logger = logging.getLogger(logger_name)
-        self._file_path = Path(file_path) if file_path is not None else None
+        self._file_path = Path(eff_file) if eff_file is not None else None
         self._file_lock = threading.Lock()
         self._on_event = on_event
+        self._policy_sha256_16: str | None = getattr(guard, "policy_sha256_16", None) or None
+        self._trace_id = trace_id
+        self._tenant_id = tenant_id
+        self._ext_seq = 0
 
-        # Optional OpenTelemetry API instrumentation (no-op if host didn't install opentelemetry-api)
+        # Optional OpenTelemetry API instrumentation (no-op if opentelemetry-api is absent)
         self._otel_tracer: Any = None
         self._otel_counters: dict[str, Any] = {}
-        if otel_enabled:
+        if eff_otel:
             try:
-                from opentelemetry import metrics as otel_metrics  # type: ignore[import-not-found]
-                from opentelemetry import trace as otel_trace  # type: ignore[import-not-found]
+                from opentelemetry import metrics as otel_metrics
+                from opentelemetry import trace as otel_trace
 
-                self._otel_tracer = otel_trace.get_tracer("bytelatch")
-                meter = otel_metrics.get_meter("bytelatch")
+                self._otel_tracer = otel_trace.get_tracer(eff_service)
+                meter = otel_metrics.get_meter(eff_service)
                 self._otel_counters = {
                     "top1_blocked": meter.create_counter("bytelatch.interventions"),
                     "dead_end": meter.create_counter("bytelatch.dead_ends"),
@@ -211,6 +261,43 @@ class TelemetryExporter:
             )
             self._thread.start()
 
+    def set_audit_context(
+        self,
+        *,
+        trace_id: str | None = None,
+        tenant_id: str | None = None,
+    ) -> None:
+        """Attach correlation/audit metadata (never raw prompts) to future emitted events."""
+        self._trace_id = trace_id
+        self._tenant_id = tenant_id
+
+    def emit_external_event(
+        self,
+        kind: str,
+        detail: dict[str, Any],
+        *,
+        stream_idx: int = 0,
+        primary_id: int = 0,
+        secondary_id: int = 0,
+    ) -> None:
+        """Emit a non-ring-buffer event (e.g., GPU Triton counters) through the same pipeline."""
+        import time
+
+        self._ext_seq += 1
+        ev = TelemetryEvent(
+            seq=self._ext_seq,
+            timestamp_ns=time.time_ns(),
+            kind=kind,
+            stream_idx=stream_idx,
+            primary_id=primary_id,
+            secondary_id=secondary_id,
+            detail=detail,
+            policy_sha256_16=self._policy_sha256_16,
+            trace_id=self._trace_id,
+            tenant_id=self._tenant_id,
+        )
+        self._emit(ev)
+
     def counters(self) -> TelemetryCounters:
         return _counters_from_raw(self._guard.telemetry_counters())
 
@@ -220,7 +307,16 @@ class TelemetryExporter:
         if not raw_list:
             return []
 
-        events = [_decode_event(r, self._guard.choreo_rule_ids) for r in raw_list]
+        events = [
+            _decode_event(
+                r,
+                self._guard.choreo_rule_ids,
+                policy_sha256_16=self._policy_sha256_16,
+                trace_id=self._trace_id,
+                tenant_id=self._tenant_id,
+            )
+            for r in raw_list
+        ]
         for ev in events:
             self._emit(ev)
         return events
@@ -262,9 +358,7 @@ class TelemetryExporter:
         # 3. Standard OpenTelemetry API (spans + counters) when installed by host app
         if self._otel_tracer is not None:
             attrs = {f"bytelatch.{k}": v for k, v in payload.items()}
-            with self._otel_tracer.start_as_current_span(
-                f"bytelatch.{ev.kind}", attributes=attrs
-            ):
+            with self._otel_tracer.start_as_current_span(f"bytelatch.{ev.kind}", attributes=attrs):
                 pass
             ctr = self._otel_counters.get(ev.kind)
             if ctr is not None:

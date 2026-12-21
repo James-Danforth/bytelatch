@@ -31,7 +31,9 @@ class ByteLatchLlamaCppProcessor:
         elif policy is not None and llm_or_gguf is not None:
             self.session = GuardSession.from_policy(policy, llm_or_gguf, num_streams=1)
         else:
-            raise ValueError("Provide `rust_guard`, `lgb_path`, or both `policy` and `llm_or_gguf`.")
+            raise ValueError(
+                "Provide `rust_guard`, `lgb_path`, or both `policy` and `llm_or_gguf`."
+            )
         self._prompt_len: int | None = None
         self._prompt_sig: bytes | None = None
 
@@ -47,8 +49,13 @@ class ByteLatchLlamaCppProcessor:
     ) -> npt.NDArray[np.float32]:
         ids_arr = np.asarray(input_ids, dtype=np.int32).ravel()
         cur_len = int(ids_arr.size)
-        if self._prompt_len is None or cur_len <= self._prompt_len or (
-            self._prompt_sig is not None and ids_arr[: self._prompt_len].tobytes() != self._prompt_sig
+        if (
+            self._prompt_len is None
+            or cur_len <= self._prompt_len
+            or (
+                self._prompt_sig is not None
+                and ids_arr[: self._prompt_len].tobytes() != self._prompt_sig
+            )
         ):
             self._prompt_len = cur_len
             self._prompt_sig = ids_arr.tobytes()

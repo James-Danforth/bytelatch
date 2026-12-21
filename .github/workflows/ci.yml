@@ -50,6 +50,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Rust clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
       - name: Rust unit tests
         run: cargo test --locked
 
@@ -71,7 +74,15 @@ jobs:
       - name: Install Python test dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install "numpy>=1.26" "pytest>=8.0"
+          python -m pip install "numpy>=1.26" "pytest>=8.0" "ruff>=0.6" "mypy>=1.11"
+
+      - name: Ruff lint
+        if: runner.os == 'Linux'
+        run: ruff check src tests
+
+      - name: Mypy strict typecheck
+        if: runner.os == 'Linux'
+        run: mypy src/bytelatch
 
       - name: Python unit & FFI tests
         run: python -m pytest tests/unit -v

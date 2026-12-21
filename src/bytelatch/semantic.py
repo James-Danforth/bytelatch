@@ -18,7 +18,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -60,7 +60,7 @@ def _feature_counts(text: str) -> Counter[str]:
     padded = f" {norm} "
     if len(padded) >= 3:
         for i in range(len(padded) - 2):
-            counts[f"g:{padded[i:i + 3]}"] += 1
+            counts[f"g:{padded[i : i + 3]}"] += 1
     return counts
 
 
@@ -111,7 +111,7 @@ class EmbeddingSemanticScorer:
 
     def __init__(
         self,
-        embed_fn: Callable[[list[str]], npt.NDArray[np.floating]],
+        embed_fn: Callable[[list[str]], npt.NDArray[np.floating[Any]]],
     ) -> None:
         self._embed_fn = embed_fn
         self._cached_key: tuple[str, ...] | None = None
@@ -124,9 +124,10 @@ class EmbeddingSemanticScorer:
             if raw.ndim == 1:
                 raw = raw.reshape(1, -1)
             norms = np.linalg.norm(raw, axis=1, keepdims=True)
-            norms = np.where(norms > 1e-12, norms, 1.0)
-            self._target_vecs = raw / norms
+            norms = np.where(norms > np.float32(1e-12), norms, np.float32(1.0))
+            self._target_vecs = np.asarray(raw / norms, dtype=np.float32)
             self._cached_key = key
+        assert self._target_vecs is not None
         return self._target_vecs
 
     def score(self, chunk: str, targets: Sequence[str]) -> tuple[float, str]:

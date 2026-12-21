@@ -88,3 +88,29 @@ select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
 python_version = "3.11"
 strict = true
 mypy_path = "src"
+
+[[tool.mypy.overrides]]
+module = [
+    "torch.*",
+    "torch",
+    "triton.*",
+    "triton",
+    "vllm.*",
+    "sglang.*",
+    "transformers.*",
+    "xgrammar.*",
+    "tiktoken.*",
+    "opentelemetry.*",
+]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["bytelatch.runtime.triton_kernels"]
+disallow_untyped_defs = false
+disallow_untyped_decorators = false
+warn_unused_ignores = false
+disable_error_code = ["no-untyped-def"]
+
+[[tool.mypy.overrides]]
+module = ["bytelatch.adapters.vllm_proc", "bytelatch.adapters.sglang_proc"]
+disallow_subclassing_any = false

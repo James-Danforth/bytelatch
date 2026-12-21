@@ -14,9 +14,21 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 from bytelatch import __version__
-from bytelatch._rust import RustGuard, check_policy_yaml, contains_banned_text, list_packs
+from bytelatch._rust import RustGuard, check_policy_yaml, explain_policy_yaml, list_packs
+from bytelatch.vocab import extract_tokenizer_csr
+
+
+def _load_tokenizer(spec: str) -> Any:
+    if spec.startswith("tiktoken:"):
+        import tiktoken
+
+        return tiktoken.get_encoding(spec.split(":", 1)[1])
+    from transformers import AutoTokenizer
+
+    return AutoTokenizer.from_pretrained(spec)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,7 +42,10 @@ def main(argv: list[str] | None = None) -> int:
     # `bytelatch init`
     p_init = sub.add_parser(
         "init",
-        help="Generate a v0.6 guard.yml (dependent latches & conditionals) from an MCP or OpenAI tool spec",
+        help=(
+            "Generate a v0.6 guard.yml (dependent latches & conditionals) "
+            "from an MCP or OpenAI tool spec"
+        ),
     )
     p_init.add_argument(
         "--spec",
@@ -163,14 +178,29 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("policy", type=Path, help="Path to guard.yml")
 
     # `bytelatch explain`
-    p_explain = sub.add_parser("explain", help="Check whether text matches a policy's block rules")
+    p_explain = sub.add_parser(
+        "explain", help="Inspect pattern matches, require_prior rules, and optional token splits"
+    )
     p_explain.add_argument("policy", type=Path, help="Path to guard.yml")
     p_explain.add_argument("--text", required=True, help="Text snippet to test")
+    p_explain.add_argument(
+        "--tokenizer",
+        default=None,
+        help="Optional HF tokenizer ID/path or 'tiktoken:<encoding>' to show token splits",
+    )
+    p_explain.add_argument("--json", action="store_true", help="Emit JSON output")
 
     # `bytelatch compile`
-    p_compile = sub.add_parser("compile", help="Precompile guard.yml + .gguf into a portable .lgb binary")
+    p_compile = sub.add_parser(
+        "compile", help="Precompile guard.yml + (.gguf or --tokenizer) into a portable .lgb binary"
+    )
     p_compile.add_argument("policy", type=Path, help="Path to guard.yml")
-    p_compile.add_argument("--gguf", type=Path, required=True, help="Path to .gguf model file")
+    src_grp = p_compile.add_mutually_exclusive_group(required=True)
+    src_grp.add_argument("--gguf", type=Path, help="Path to .gguf model file")
+    src_grp.add_argument(
+        "--tokenizer",
+        help="HF tokenizer ID/path or 'tiktoken:<encoding>'",
+    )
     p_compile.add_argument("-o", "--output", type=Path, required=True, help="Output .lgb path")
 
     args = parser.parse_args(argv)
@@ -231,7 +261,8 @@ def main(argv: list[str] | None = None) -> int:
             if report.recommended_max_entropy is not None:
                 print(
                     f"  recommended:     max_token_entropy={report.recommended_max_entropy:.3f} "
-                    f"{report.unit} (min_output_tokens={report.min_output_tokens}, method={report.method})"
+                    f"{report.unit} (min_output_tokens={report.min_output_tokens}, "
+                    f"method={report.method})"
                 )
             else:
                 print("  recommended:     no entropy/logprob observations found in logs")
@@ -289,12 +320,52 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "explain":
         yaml_text = args.policy.read_text(encoding="utf-8-sig")
-        matched = contains_banned_text(yaml_text, args.text)
-        print(f"matched={matched} text={args.text!r}")
-        return 1 if matched else 0
+        diag = explain_policy_yaml(yaml_text, args.text)
+        if args.tokenizer:
+            tok = _load_tokenizer(args.tokenizer)
+            ids = tok.encode(args.text)
+            if hasattr(tok, "decode_single_token_bytes"):
+                splits = [
+                    {
+                        "id": int(tid),
+                        "text": tok.decode_single_token_bytes(int(tid)).decode(
+                            "utf-8", errors="replace"
+                        ),
+                    }
+                    for tid in ids
+                ]
+            else:
+                splits = [{"id": int(tid), "text": tok.decode([int(tid)])} for tid in ids]
+            diag["tokens"] = splits
+
+        if args.json:
+            print(json.dumps(diag, indent=2))
+        else:
+            print(f"matched={diag['matched']} text={args.text!r}")
+            if diag["match_end_offsets"]:
+                print(f"  match_end_offsets: {diag['match_end_offsets']}")
+            for pat in diag["matched_patterns"]:
+                kind = "regex" if pat["is_regex"] else "word"
+                print(f"  matched_pattern ({kind}): {pat['source']!r}")
+            for rp in diag["require_prior"]:
+                print(
+                    f"  require_prior[{rp['id']}] (scope={rp['scope']}): "
+                    f"prior_matched={rp['prior_matched']} block_matched={rp['block_matched']}"
+                )
+            if "tokens" in diag:
+                tok_disp = " | ".join(f"{t['id']}:{t['text']!r}" for t in diag["tokens"])
+                print(f"  tokens: {tok_disp}")
+        return 1 if diag["matched"] else 0
 
     if args.cmd == "compile":
-        guard = RustGuard.from_yaml_and_gguf(args.policy, args.gguf)
+        if args.gguf is not None:
+            guard = RustGuard.from_yaml_and_gguf(args.policy, args.gguf)
+        else:
+            tok = _load_tokenizer(args.tokenizer)
+            tok_offsets, tok_bytes, v_sz, eos_id = extract_tokenizer_csr(tok)
+            guard = RustGuard.from_yaml_and_vocab(
+                args.policy, tok_offsets, tok_bytes, vocab_size=v_sz, eos_token_id=eos_id
+            )
         out_path = guard.save_lgb(args.output)
         print(
             f"Compiled {out_path} ({guard.num_states} DFA states, "

@@ -522,8 +522,8 @@ pub fn deserialize_conditionals_section(
                 return Err(());
             }
             let mut d = Vec::with_capacity(ns * 256);
-            for ch in data[*c..*c + db].chunks_exact(4) {
-                d.push(i32::from_le_bytes(ch.try_into().unwrap()));
+            for ch in data[*c..*c + db].as_chunks::<4>().0 {
+                d.push(i32::from_le_bytes(*ch));
             }
             *c += db;
             if *c + ns > data.len() {
@@ -548,8 +548,8 @@ pub fn deserialize_conditionals_section(
             return Err(());
         }
         let mut block_ban_bits = Vec::with_capacity(sb * num_words);
-        for ch in data[cur..cur + b_ban_bytes].chunks_exact(4) {
-            block_ban_bits.push(u32::from_le_bytes(ch.try_into().unwrap()));
+        for ch in data[cur..cur + b_ban_bytes].as_chunks::<4>().0 {
+            block_ban_bits.push(u32::from_le_bytes(*ch));
         }
         cur += b_ban_bytes;
 

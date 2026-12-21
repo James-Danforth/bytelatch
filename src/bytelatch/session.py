@@ -58,10 +58,9 @@ class GuardSession:
             guard.new_conditional_state() for _ in range(num_streams)
         ]
         self._device_guards: dict[str, DeviceGuard] = {}
+        self._gpu_entropy: dict[str, tuple[Any, ...]] = {}
         if telemetry or telemetry_file_path is not None:
-            self.enable_telemetry(
-                file_path=telemetry_file_path, interval_ms=telemetry_interval_ms
-            )
+            self.enable_telemetry(file_path=telemetry_file_path, interval_ms=telemetry_interval_ms)
 
     @property
     def log_only(self) -> bool:
@@ -85,7 +84,9 @@ class GuardSession:
         num_streams: int = 1,
         log_only: bool | None = None,
     ) -> GuardSession:
-        if isinstance(tokenizer_or_gguf, (str, os.PathLike)) and str(tokenizer_or_gguf).lower().endswith(".gguf"):
+        if isinstance(tokenizer_or_gguf, (str, os.PathLike)) and str(
+            tokenizer_or_gguf
+        ).lower().endswith(".gguf"):
             guard = RustGuard.from_yaml_and_gguf(
                 policy, tokenizer_or_gguf, vocab_size=vocab_size, eos_token_id=eos_token_id
             )
@@ -185,7 +186,7 @@ class GuardSession:
         *,
         stream_idx: int = 0,
     ) -> None:
-        """Start a new turn (resetting per-turn DFA/entropy while keeping latches) and scan prompt."""
+        """Start a new turn (resetting DFA/entropy while keeping latches) and scan prompt."""
         self.reset(stream_idx, keep_latches=True)
         if self.guard.num_choreo_rules == 0:
             return
@@ -196,9 +197,7 @@ class GuardSession:
             return
         arr = np.asarray(tokens, dtype=np.int32).ravel()
         if arr.size > 0:
-            self.guard.accept_choreo_tokens(
-                self._choreo_states[stream_idx], arr, is_prompt=True
-            )
+            self.guard.accept_choreo_tokens(self._choreo_states[stream_idx], arr, is_prompt=True)
 
     def feed_semantic_text(self, delta: str) -> None:
         """Non-blocking feed of decoded text delta into the attached `SemanticHook`."""
@@ -213,7 +212,7 @@ class GuardSession:
         otel_enabled: bool = True,
         on_event: Any | None = None,
     ) -> TelemetryExporter:
-        """Start background zero-sync telemetry draining into `logging`, optional file, & OTel API."""
+        """Start background zero-sync telemetry draining into logging, file, and OTel API."""
         from bytelatch.telemetry import TelemetryExporter
 
         if self.telemetry_exporter is not None:
@@ -265,7 +264,7 @@ class GuardSession:
         self._num_streams = num_streams
 
     def reset(self, stream_idx: int | None = None, *, keep_latches: bool = False) -> None:
-        """Reset stream state. Pass `keep_latches=True` to reset a turn while keeping unlocked rules."""
+        """Reset stream state; pass `keep_latches=True` to preserve unlocked rules across turns."""
         if stream_idx is None:
             for i in range(self._num_streams):
                 self._states[i] = self.guard.start_text
@@ -273,12 +272,21 @@ class GuardSession:
                 self._entropy_states[i].reset()
                 self.guard.reset_choreo_state(self._choreo_states[i], keep_latches=keep_latches)
                 self.guard.reset_conditional_state(self._cond_states[i])
+            for ent_bufs in self._gpu_entropy.values():
+                ent_bufs[1].zero_()
+                ent_bufs[2].zero_()
+                ent_bufs[3].zero_()
             if self.semantic_hook is not None and not keep_latches:
                 self.semantic_hook.reset()
         else:
             self._states[stream_idx] = self.guard.start_text
             self._cursors[stream_idx] = 0
             self._entropy_states[stream_idx].reset()
+            for ent_bufs in self._gpu_entropy.values():
+                if stream_idx < int(ent_bufs[1].shape[0]):
+                    ent_bufs[1][stream_idx] = 0
+                    ent_bufs[2][stream_idx] = 0
+                    ent_bufs[3][stream_idx] = 0
             self.guard.reset_choreo_state(
                 self._choreo_states[stream_idx], keep_latches=keep_latches
             )
@@ -327,9 +335,7 @@ class GuardSession:
         self._states[stream_idx] = q
         self._cursors[stream_idx] += int(arr.size)
         if self.guard.num_choreo_rules > 0:
-            self.guard.accept_choreo_tokens(
-                self._choreo_states[stream_idx], arr, is_prompt=False
-            )
+            self.guard.accept_choreo_tokens(self._choreo_states[stream_idx], arr, is_prompt=False)
         if self.guard.num_conditional_rules > 0:
             self.guard.accept_conditional_tokens(self._cond_states[stream_idx], arr)
         return q
@@ -352,12 +358,29 @@ class GuardSession:
         self._states[stream_idx] = q
         self._cursors[stream_idx] = cur_len
         if self.guard.num_choreo_rules > 0:
-            self.guard.accept_choreo_tokens(
-                self._choreo_states[stream_idx], arr, is_prompt=False
-            )
+            self.guard.accept_choreo_tokens(self._choreo_states[stream_idx], arr, is_prompt=False)
         if self.guard.num_conditional_rules > 0:
             self.guard.accept_conditional_tokens(self._cond_states[stream_idx], arr)
         return q
+
+    def _get_gpu_entropy_buffers(self, device: torch.device) -> tuple[Any, ...]:
+        import torch
+
+        key = str(device)
+        bufs = self._gpu_entropy.get(key)
+        m = max(1, self._num_streams)
+        if bufs is None or int(bufs[1].shape[0]) < m:
+            bufs = (
+                torch.zeros((m, self.guard.entropy_window), dtype=torch.float32, device=device),
+                torch.zeros(m, dtype=torch.int32, device=device),
+                torch.zeros(m, dtype=torch.int32, device=device),
+                torch.zeros(m, dtype=torch.int32, device=device),
+                torch.zeros(m, dtype=torch.float32, device=device),
+                torch.zeros((1,), dtype=torch.int64, device=device),
+                torch.ones(m, dtype=torch.bool, device=device),
+            )
+            self._gpu_entropy[key] = bufs
+        return bufs
 
     def _apply_1d_numpy(self, idx: int, logits_1d: npt.NDArray[np.float32]) -> None:
         outcome = self.guard.apply_full_1d(
@@ -426,7 +449,9 @@ class GuardSession:
                 return logits
             if logits.ndim == 2:
                 b = int(logits.shape[0])
-                indices = list(range(b)) if stream_indices is None else [int(i) for i in stream_indices]
+                indices = (
+                    list(range(b)) if stream_indices is None else [int(i) for i in stream_indices]
+                )
                 if sem_force and self.guard.eos_token_id < logits.shape[1]:
                     logits[:] = -np.inf
                     logits[:, self.guard.eos_token_id] = 0.0
@@ -470,22 +495,111 @@ class GuardSession:
             raise ValueError(f"Expected 1D or 2D logits tensor, got shape {tuple(logits.shape)}")
 
         b = int(logits_2d.shape[0])
-        torch_indices: Sequence[int] = range(b) if stream_indices is None else stream_indices
-        row_states_np = np.fromiter(
-            (self._states[i] if i >= 0 else -1 for i in torch_indices),
-            dtype=np.int32,
-            count=b,
+        indices = list(range(b)) if stream_indices is None else [int(i) for i in stream_indices]
+        sem_force = (
+            self.semantic_hook is not None
+            and self.semantic_hook.force_eos
+            and self.semantic_hook.triggered
+            and self.guard.eos_token_id >= 0
+            and not self.log_only
         )
 
         # Zero-copy CPU torch.Tensor -> Rust native engine!
-        if logits_2d.device.type == "cpu" and logits_2d.dtype == torch.float32 and logits_2d.is_contiguous():
-            self.guard.apply_dense_batch(row_states_np, logits_2d.numpy())
+        if (
+            logits_2d.device.type == "cpu"
+            and logits_2d.dtype == torch.float32
+            and logits_2d.is_contiguous()
+        ):
+            self.apply(logits_2d.numpy(), stream_indices=indices)
+            return logits
+
+        if sem_force and self.guard.eos_token_id < int(logits_2d.shape[1]):
+            logits_2d.fill_(float("-inf"))
+            logits_2d[:, self.guard.eos_token_id] = 0.0
             return logits
 
         # GPU VRAM tensor -> zero-sync Triton kernels!
         dg = self._get_device_guard(logits_2d.device)
+        row_states_np = np.fromiter(
+            (self._states[i] if i >= 0 else -1 for i in indices),
+            dtype=np.int32,
+            count=b,
+        )
         row_states_t = torch.from_numpy(row_states_np).to(logits_2d.device, non_blocking=True)
         from bytelatch.runtime import triton_kernels
 
         triton_kernels.apply_ban_mask(logits_2d, row_states_t, dg)
+        if dg.soft_penalty > 0.0:
+            triton_kernels.apply_soft_penalty(
+                logits_2d,
+                row_states_t,
+                dg.soft_penalty,
+                dg.prefix_pen_offsets,
+                dg.prefix_pen_tids,
+                dg.prefix_pen_ratios,
+                dg.vocab_size,
+                dg.num_states,
+            )
+
+        if dg.choreo_rules:
+            row_latches_np = np.fromiter(
+                (int(self._choreo_states[i].latches) if i >= 0 else 0 for i in indices),
+                dtype=np.int32,
+                count=b,
+            )
+            row_latches_t = torch.from_numpy(row_latches_np).to(logits_2d.device, non_blocking=True)
+            for r_idx, rule in enumerate(dg.choreo_rules):
+                row_b_np = np.fromiter(
+                    (
+                        int(self._choreo_states[i].block_states[r_idx]) if i >= 0 else -1
+                        for i in indices
+                    ),
+                    dtype=np.int32,
+                    count=b,
+                )
+                row_b_t = torch.from_numpy(row_b_np).to(logits_2d.device, non_blocking=True)
+                triton_kernels.apply_choreo_rule_mask(
+                    logits_2d,
+                    row_b_t,
+                    row_latches_t,
+                    r_idx,
+                    rule.block_ban_bits,
+                    dg.vocab_size,
+                    rule.block_num_states,
+                )
+                if dg.soft_penalty > 0.0:
+                    triton_kernels.apply_soft_penalty(
+                        logits_2d,
+                        row_b_t,
+                        dg.soft_penalty,
+                        rule.block_prefix_pen_offsets,
+                        rule.block_prefix_pen_tids,
+                        rule.block_prefix_pen_ratios,
+                        dg.vocab_size,
+                        rule.block_num_states,
+                        row_latches=row_latches_t,
+                        rule_idx=r_idx,
+                    )
+
+        if dg.entropy_enabled:
+            ent_ring, ent_head, ent_cnt, ent_seen, ent_last, ent_trips, ent_en = (
+                self._get_gpu_entropy_buffers(logits_2d.device)
+            )
+            idx_map_t = torch.tensor(
+                [i if i >= 0 else 0 for i in indices], dtype=torch.int64, device=logits_2d.device
+            )
+            local_pos_t = torch.zeros(b, dtype=torch.int32, device=logits_2d.device)
+            triton_kernels.apply_entropy_circuit_breaker(
+                logits_2d,
+                idx_map_t,
+                local_pos_t,
+                ent_en,
+                ent_ring,
+                ent_head,
+                ent_cnt,
+                ent_seen,
+                ent_last,
+                ent_trips,
+                dg,
+            )
         return logits

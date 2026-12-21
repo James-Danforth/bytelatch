@@ -13,6 +13,7 @@ use crate::entropy::{EntropyConfig, EntropyUnit, MAX_ENTROPY_WINDOW};
 use crate::lgb::DeadEndMode;
 use crate::packs::{get_pack, valid_pack_names};
 use crate::recovery::{GuardMode, RecoveryAction};
+use crate::regex::parse_regex;
 
 pub const MAX_POLICY_FILE_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const MAX_WORDS: usize = 10_000;
@@ -22,14 +23,38 @@ pub const MAX_WORD_BYTES: usize = 256;
 pub enum WordBoundary {
     None,
     Left,
+    Right,
+    Both,
 }
 
 #[derive(Debug, Clone)]
 pub struct BlockRules {
     pub words: Vec<String>,
+    pub patterns: Vec<String>,
     pub case_sensitive: bool,
     pub normalize_whitespace: bool,
     pub word_boundary: WordBoundary,
+}
+
+#[derive(Debug, Clone)]
+pub struct TelemetryConfig {
+    pub log_level: String,
+    pub file_path: Option<String>,
+    pub export_interval_ms: u32,
+    pub otel_enabled: bool,
+    pub otel_service_name: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            log_level: "info".to_string(),
+            file_path: None,
+            export_interval_ms: 50,
+            otel_enabled: true,
+            otel_service_name: "bytelatch".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +86,7 @@ pub struct Policy {
     pub allow_opt_out: bool,
     pub on_dead_end: DeadEndMode,
     pub limits: Limits,
-    pub log_level: String,
+    pub telemetry: TelemetryConfig,
     pub source_path: Option<String>,
     pub sha256_bytes: [u8; 32],
     pub sha256_hex: String,
@@ -94,7 +119,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -542,7 +567,9 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 &[
                     "id",
                     "prior",
+                    "prior_patterns",
                     "block",
+                    "block_patterns",
                     "case_sensitive",
                     "normalize_whitespace",
                     "word_boundary",
@@ -567,7 +594,13 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 None => WordBoundary::None,
                 Some(Yaml::String(s)) if s == "none" => WordBoundary::None,
                 Some(Yaml::String(s)) if s == "left" => WordBoundary::Left,
-                Some(_) => return Err(format!("{prefix}.word_boundary: must be 'none' or 'left'")),
+                Some(Yaml::String(s)) if s == "right" => WordBoundary::Right,
+                Some(Yaml::String(s)) if s == "both" => WordBoundary::Both,
+                Some(_) => {
+                    return Err(format!(
+                        "{prefix}.word_boundary: must be 'none', 'left', 'right', or 'both'"
+                    ))
+                }
             };
             let scope = match map_get(rmap, "scope") {
                 None => ChoreoScope::Output,
@@ -584,25 +617,61 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 Some(prior_val) => {
                     parse_str_or_list(prior_val, normalize_whitespace, &format!("{prefix}.prior"))?
                 }
-                None if scope == ChoreoScope::External => Vec::new(),
-                None => return Err(format!("{prefix}.prior: required field is missing")),
+                None => Vec::new(),
             };
-            let Some(block_val) = map_get(rmap, "block") else {
-                return Err(format!("{prefix}.block: required field is missing"));
+            let prior_patterns = match map_get(rmap, "prior_patterns") {
+                Some(pp_val) => {
+                    let list = parse_str_or_list(pp_val, false, &format!("{prefix}.prior_patterns"))?;
+                    for (p_idx, p) in list.iter().enumerate() {
+                        parse_regex(p, case_sensitive)
+                            .map_err(|e| format!("{prefix}.prior_patterns[{p_idx}]: {e}"))?;
+                    }
+                    list
+                }
+                None => Vec::new(),
             };
-            let block_words = parse_str_or_list(block_val, normalize_whitespace, &format!("{prefix}.block"))?;
+            if scope != ChoreoScope::External && prior_words.is_empty() && prior_patterns.is_empty() {
+                return Err(format!(
+                    "{prefix}.prior: required field is missing (provide 'prior' or 'prior_patterns')"
+                ));
+            }
+
+            let block_words = match map_get(rmap, "block") {
+                Some(block_val) => {
+                    parse_str_or_list(block_val, normalize_whitespace, &format!("{prefix}.block"))?
+                }
+                None => Vec::new(),
+            };
+            let block_patterns = match map_get(rmap, "block_patterns") {
+                Some(bp_val) => {
+                    let list = parse_str_or_list(bp_val, false, &format!("{prefix}.block_patterns"))?;
+                    for (p_idx, p) in list.iter().enumerate() {
+                        parse_regex(p, case_sensitive)
+                            .map_err(|e| format!("{prefix}.block_patterns[{p_idx}]: {e}"))?;
+                    }
+                    list
+                }
+                None => Vec::new(),
+            };
+            if block_words.is_empty() && block_patterns.is_empty() {
+                return Err(format!(
+                    "{prefix}.block: required field is missing (provide 'block' or 'block_patterns')"
+                ));
+            }
             let action = parse_action(rmap, RecoveryAction::Mask, true, &prefix)?;
 
             require_prior.push(RequirePriorRule {
                 id,
                 prior: BlockRules {
                     words: prior_words,
+                    patterns: prior_patterns,
                     case_sensitive,
                     normalize_whitespace,
                     word_boundary,
                 },
                 block: BlockRules {
                     words: block_words,
+                    patterns: block_patterns,
                     case_sensitive,
                     normalize_whitespace,
                     word_boundary,
@@ -661,7 +730,13 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 None => WordBoundary::None,
                 Some(Yaml::String(s)) if s == "none" => WordBoundary::None,
                 Some(Yaml::String(s)) if s == "left" => WordBoundary::Left,
-                Some(_) => return Err(format!("{prefix}.word_boundary: must be 'none' or 'left'")),
+                Some(Yaml::String(s)) if s == "right" => WordBoundary::Right,
+                Some(Yaml::String(s)) if s == "both" => WordBoundary::Both,
+                Some(_) => {
+                    return Err(format!(
+                        "{prefix}.word_boundary: must be 'none', 'left', 'right', or 'both'"
+                    ))
+                }
             };
             let Some(wi_val) = map_get(cmap, "when_inside") else {
                 return Err(format!("{prefix}.when_inside: required mapping is missing"));
@@ -691,18 +766,21 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 id,
                 enter: BlockRules {
                     words: enter_words,
+                    patterns: Vec::new(),
                     case_sensitive,
                     normalize_whitespace,
                     word_boundary: WordBoundary::None,
                 },
                 exit: BlockRules {
                     words: exit_words,
+                    patterns: Vec::new(),
                     case_sensitive,
                     normalize_whitespace,
                     word_boundary: WordBoundary::None,
                 },
                 block: BlockRules {
                     words: block_words,
+                    patterns: Vec::new(),
                     case_sensitive,
                     normalize_whitespace,
                     word_boundary,
@@ -722,6 +800,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             block_map,
             &[
                 "words",
+                "patterns",
                 "packs",
                 "exclude",
                 "case_sensitive",
@@ -752,18 +831,58 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             None => WordBoundary::None,
             Some(Yaml::String(s)) if s == "none" => WordBoundary::None,
             Some(Yaml::String(s)) if s == "left" => WordBoundary::Left,
-            Some(_) => return Err("block.word_boundary: must be 'none' or 'left'".to_string()),
+            Some(Yaml::String(s)) if s == "right" => WordBoundary::Right,
+            Some(Yaml::String(s)) if s == "both" => WordBoundary::Both,
+            Some(_) => {
+                return Err("block.word_boundary: must be 'none', 'left', 'right', or 'both'".to_string())
+            }
         };
 
-        let words = expand_packs_and_exclude(
-            block_map,
-            "words",
-            normalize_whitespace,
-            case_sensitive,
-            "block",
-        )?;
+        let words = if map_get(block_map, "words").is_some() || map_get(block_map, "packs").is_some() {
+            expand_packs_and_exclude(
+                block_map,
+                "words",
+                normalize_whitespace,
+                case_sensitive,
+                "block",
+            )?
+        } else {
+            Vec::new()
+        };
+
+        let mut patterns = Vec::new();
+        if let Some(pats_val) = map_get(block_map, "patterns") {
+            let Some(pats_seq) = pats_val.as_vec() else {
+                return Err("block.patterns: must be a list of regex strings".to_string());
+            };
+            if pats_seq.len() > MAX_WORDS {
+                return Err(format!("block.patterns: exceeds {MAX_WORDS} entries"));
+            }
+            let mut seen_p = HashSet::new();
+            for (idx, item) in pats_seq.iter().enumerate() {
+                let Some(s) = item.as_str() else {
+                    return Err(format!("block.patterns[{idx}]: must be a string"));
+                };
+                if s.contains('\0') {
+                    return Err(format!("block.patterns[{idx}]: must not contain NUL byte"));
+                }
+                parse_regex(s, case_sensitive)
+                    .map_err(|e| format!("block.patterns[{idx}]: {e}"))?;
+                if seen_p.insert(s.to_string()) {
+                    patterns.push(s.to_string());
+                }
+            }
+        }
+
+        if words.is_empty() && patterns.is_empty() {
+            return Err(
+                "block: must define at least one entry in 'words', 'packs', or 'patterns'"
+                    .to_string(),
+            );
+        }
         BlockRules {
             words,
+            patterns,
             case_sensitive,
             normalize_whitespace,
             word_boundary,
@@ -771,6 +890,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
     } else if entropy.enabled || !require_prior.is_empty() || !conditionals.is_empty() {
         BlockRules {
             words: Vec::new(),
+            patterns: Vec::new(),
             case_sensitive: false,
             normalize_whitespace: true,
             word_boundary: WordBoundary::None,
@@ -825,7 +945,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
     }
 
     // telemetry (v0.4: log_level, optional file_path, export_interval_ms, otel)
-    let mut log_level = "info".to_string();
+    let mut telemetry = TelemetryConfig::default();
     if let Some(tel_val) = map_get(root_map, "telemetry") {
         let Some(tel_map) = tel_val.as_hash() else {
             return Err("telemetry: must be a mapping".to_string());
@@ -842,35 +962,40 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             if !matches!(s, "debug" | "info" | "warning") {
                 return Err("telemetry.log_level: must be 'debug', 'info', or 'warning'".to_string());
             }
-            log_level = s.to_string();
+            telemetry.log_level = s.to_string();
         }
         if let Some(fp) = map_get(tel_map, "file_path") {
-            if fp
-                .as_str()
-                .map(|s| s.trim().is_empty() || s.contains('\0'))
-                .unwrap_or(true)
-            {
+            let Some(s) = fp.as_str() else {
+                return Err("telemetry.file_path: must be a non-empty string path".to_string());
+            };
+            if s.trim().is_empty() || s.contains('\0') {
                 return Err("telemetry.file_path: must be a non-empty string path".to_string());
             }
+            telemetry.file_path = Some(s.to_string());
         }
-        let _interval = req_usize(
+        telemetry.export_interval_ms = req_usize(
             tel_map,
             "export_interval_ms",
             50,
             5,
             60_000,
             "telemetry.export_interval_ms",
-        )?;
+        )? as u32;
         if let Some(otel_val) = map_get(tel_map, "otel") {
             let Some(otel_map) = otel_val.as_hash() else {
                 return Err("telemetry.otel: must be a mapping".to_string());
             };
             check_unknown_keys(otel_map, &["enabled", "service_name"], "telemetry.otel")?;
-            let _en = req_bool(otel_map, "enabled", true, "telemetry.otel.enabled")?;
+            telemetry.otel_enabled =
+                req_bool(otel_map, "enabled", true, "telemetry.otel.enabled")?;
             if let Some(sn) = map_get(otel_map, "service_name") {
-                if sn.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                let Some(s) = sn.as_str() else {
+                    return Err("telemetry.otel.service_name: must be a non-empty string".to_string());
+                };
+                if s.trim().is_empty() {
                     return Err("telemetry.otel.service_name: must be a non-empty string".to_string());
                 }
+                telemetry.otel_service_name = s.to_string();
             }
         }
     }
@@ -889,7 +1014,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         allow_opt_out,
         on_dead_end,
         limits,
-        log_level,
+        telemetry,
         source_path: source_path.map(|s| s.to_string()),
         sha256_bytes: digest,
         sha256_hex: hex_encode(&digest),

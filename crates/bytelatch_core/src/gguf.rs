@@ -63,8 +63,8 @@ fn scalar_size(vtype: u32) -> Option<usize> {
     match vtype {
         0 | 1 | 7 => Some(1),  // UINT8, INT8, BOOL
         2 | 3 => Some(2),      // UINT16, INT16
-        4 | 5 | 6 => Some(4),  // UINT32, INT32, FLOAT32
-        10 | 11 | 12 => Some(8), // UINT64, INT64, FLOAT64
+        4..=6 => Some(4),   // UINT32, INT32, FLOAT32
+        10..=12 => Some(8), // UINT64, INT64, FLOAT64
         _ => None,
     }
 }

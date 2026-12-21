@@ -31,7 +31,9 @@ class ByteLatchHFProcessor:
         elif lgb_path is not None:
             self.session = GuardSession.from_lgb(lgb_path, num_streams=1)
         elif policy is not None and tokenizer is not None:
-            self.session = GuardSession.from_policy(policy, tokenizer, vocab_size=vocab_size, num_streams=1)
+            self.session = GuardSession.from_policy(
+                policy, tokenizer, vocab_size=vocab_size, num_streams=1
+            )
         else:
             raise ValueError("Provide `rust_guard`, `lgb_path`, or both `policy` and `tokenizer`.")
         self._prompt_len: int | None = None
@@ -66,4 +68,4 @@ class ByteLatchHFProcessor:
                 else:
                     self.session.sync_output_ids(row_gen, stream_idx=b)
                 self._prev_last_tokens[b] = int(row_gen[gen_len - 1])
-        return self.session.apply(scores)  # type: ignore[return-value]
+        return self.session.apply(scores)

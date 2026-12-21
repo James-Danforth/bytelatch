@@ -6,6 +6,7 @@ executes zero-host-sync Triton kernels on GPU VRAM.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import weakref
@@ -38,7 +39,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _ATTACHED_IDS: set[int] = set()
-_ATTACHED_FINALIZERS: list[weakref.finalize] = []
+_ATTACHED_FINALIZERS: list[Any] = []
 
 
 def _mark_attached(req_states: Any) -> bool:
@@ -47,27 +48,27 @@ def _mark_attached(req_states: Any) -> bool:
     if key in _ATTACHED_IDS:
         return False
     _ATTACHED_IDS.add(key)
-    try:
+    with contextlib.suppress(TypeError):
         _ATTACHED_FINALIZERS.append(weakref.finalize(anchor, _ATTACHED_IDS.discard, key))
-    except TypeError:
-        pass
     return True
 
 
-@lru_cache(maxsize=1)
-def _frontend_policy_opt_out(policy_path: str) -> tuple[bool, bool]:
+@lru_cache(maxsize=4)
+def _frontend_policy_meta(policy_path: str) -> tuple[bool, bool, frozenset[str]]:
     if not policy_path.strip():
-        return (False, True)
+        return (False, True, frozenset())
     p = Path(policy_path)
     if not p.is_file():
-        return (False, True)
+        return (False, True, frozenset())
     try:
-        from bytelatch._rust import check_policy_yaml
+        from bytelatch._rust import policy_meta_json
 
-        _, allow_opt = check_policy_yaml(p.read_text(encoding="utf-8-sig"))
-        return (True, allow_opt)
+        meta = policy_meta_json(p.read_text(encoding="utf-8-sig"))
+        allow_opt = bool(meta.get("allow_opt_out", False))
+        rids = frozenset(str(r) for r in (meta.get("rule_ids") or ()))
+        return (True, allow_opt, rids)
     except Exception:
-        return (False, True)
+        return (False, True, frozenset())
 
 
 class ByteLatchProcessor(LogitsProcessor):
@@ -82,7 +83,9 @@ class ByteLatchProcessor(LogitsProcessor):
         self._row_states_buf: torch.Tensor | None = None
 
         if not _mark_attached(req_states):
-            logger.warning("ByteLatchProcessor already attached via entry point; skipping duplicate.")
+            logger.warning(
+                "ByteLatchProcessor already attached via entry point; skipping duplicate."
+            )
             return
 
         policy_env = os.environ.get("BYTELATCH_POLICY", "").strip()
@@ -109,17 +112,20 @@ class ByteLatchProcessor(LogitsProcessor):
         self._allow_opt_out = rust_guard.allow_opt_out
 
         device = req_states.device
+        self.rust_guard = rust_guard
         self.guard = rust_guard.to_device(device)
 
         m = int(req_states.max_num_reqs)
         pin = device.type == "cuda"
-        self.enabled_np: np.ndarray = np.zeros(m, dtype=np.bool_)
-        self.dirty_np: np.ndarray = np.zeros(m, dtype=np.bool_)
+        self.enabled_np: np.ndarray[Any, Any] = np.zeros(m, dtype=np.bool_)
+        self.dirty_np: np.ndarray[Any, Any] = np.zeros(m, dtype=np.bool_)
         self.enabled_cpu: torch.Tensor = torch.zeros(m, dtype=torch.bool, pin_memory=pin)
         self.enabled_gpu: torch.Tensor = torch.zeros(m, dtype=torch.bool, device=device)
         self.staged_slots_cpu: torch.Tensor = torch.empty(m, dtype=torch.int64, pin_memory=pin)
         self.staged_slots_gpu: torch.Tensor = torch.empty(m, dtype=torch.int64, device=device)
-        self.slot_state: torch.Tensor = torch.full((m,), self.guard.start_text, dtype=torch.int32, device=device)
+        self.slot_state: torch.Tensor = torch.full(
+            (m,), self.guard.start_text, dtype=torch.int32, device=device
+        )
         self.slot_cursor: torch.Tensor = torch.zeros(m, dtype=torch.int32, device=device)
 
         # v0.3 require_prior per-slot GPU state (supports remote `scope: external` via extra_args)
@@ -159,46 +165,100 @@ class ByteLatchProcessor(LogitsProcessor):
             self.last_entropy = torch.zeros(m, dtype=torch.float32, device=device)
             self.entropy_trip_count = torch.zeros((1,), dtype=torch.int64, device=device)
 
+        # v0.4 Telemetry Bridge (bridges GPU entropy trips & audit context to TelemetryExporter)
+        from bytelatch.telemetry import TelemetryExporter
+
+        self.telemetry_exporter = TelemetryExporter(self.rust_guard, start_thread=False)
+        self._last_gpu_entropy_trips: int = 0
+        self._telemetry_stop = None
+        if self.guard.entropy_enabled and self.entropy_trip_count is not None:
+            import threading
+
+            stop_ev = threading.Event()
+            self._telemetry_stop = stop_ev
+            interval_s = max(
+                0.05, float(self.rust_guard.telemetry_config.get("export_interval_ms", 50)) / 1000.0
+            )
+
+            def _poll_gpu_telemetry() -> None:
+                while not stop_ev.wait(interval_s):
+                    self._flush_gpu_telemetry()
+
+            t = threading.Thread(
+                target=_poll_gpu_telemetry, name="bytelatch-vllm-telemetry", daemon=True
+            )
+            t.start()
+
         self._active = True
 
         logger.info(
-            "ByteLatch active (Rust core): policy=%s dfa_states=%d choreo_rules=%d entropy=%s vocab=%d",
+            "ByteLatch active (Rust core): policy=%s dfa_states=%d choreo_rules=%d "
+            "entropy=%s soft_penalty=%.2f vocab=%d",
             policy_env,
             self.guard.num_states,
             num_rules,
             self.guard.entropy_enabled,
+            self.guard.soft_penalty,
             self.guard.vocab_size,
         )
+
+    def _flush_gpu_telemetry(self) -> None:
+        if self.entropy_trip_count is None or self.guard is None:
+            return
+        cur_trips = int(self.entropy_trip_count.item())
+        if cur_trips > self._last_gpu_entropy_trips:
+            delta = cur_trips - self._last_gpu_entropy_trips
+            self._last_gpu_entropy_trips = cur_trips
+            for _ in range(delta):
+                self.telemetry_exporter.emit_external_event(
+                    "entropy_trip",
+                    {"eos_token_id": self.guard.eos_token_id, "source": "gpu_triton"},
+                )
 
     @classmethod
     def validate_params(cls, sampling_params: SamplingParams) -> None:
         extra = getattr(sampling_params, "extra_args", None)
         if not extra:
             return
-        allowed = {"bytelatch_enabled", "bytelatch_unlocked_rules"}
+        allowed = {
+            "bytelatch_enabled",
+            "bytelatch_unlocked_rules",
+            "bytelatch_trace_id",
+            "bytelatch_tenant_id",
+        }
         for key in extra:
             if key.startswith("bytelatch_") and key not in allowed:
                 raise ValueError(f"Unknown ByteLatch extra_args key: {key!r}")
+        policy_env = os.environ.get("BYTELATCH_POLICY", "")
+        has_pol, allow_opt, valid_rules = _frontend_policy_meta(policy_env)
         if "bytelatch_enabled" in extra:
             val = extra["bytelatch_enabled"]
             if type(val) is not bool:
                 raise ValueError(
                     f"extra_args['bytelatch_enabled'] must be a bool, got {type(val).__name__}"
                 )
-            if val is False:
-                has_pol, allow_opt = _frontend_policy_opt_out(os.environ.get("BYTELATCH_POLICY", ""))
-                if has_pol and not allow_opt:
-                    raise ValueError(
-                        "ByteLatch opt-out (bytelatch_enabled=false) is disabled by server policy"
-                    )
+            if val is False and has_pol and not allow_opt:
+                raise ValueError(
+                    "ByteLatch opt-out (bytelatch_enabled=false) is disabled by server policy"
+                )
         if "bytelatch_unlocked_rules" in extra:
             rules = extra["bytelatch_unlocked_rules"]
-            if not isinstance(rules, list) or len(rules) > 32 or not all(
-                isinstance(r, str) and r.strip() for r in rules
+            if (
+                not isinstance(rules, list)
+                or len(rules) > 32
+                or not all(isinstance(r, str) and r.strip() for r in rules)
             ):
                 raise ValueError(
-                    "extra_args['bytelatch_unlocked_rules'] must be a list of up to 32 non-empty rule ID strings"
+                    "extra_args['bytelatch_unlocked_rules'] must be a list of "
+                    "up to 32 non-empty rule ID strings"
                 )
+            if has_pol:
+                unknown = [r for r in rules if r not in valid_rules]
+                if unknown:
+                    raise ValueError(
+                        "Unknown require_prior rule ID(s) in "
+                        f"extra_args['bytelatch_unlocked_rules']: {unknown}"
+                    )
 
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> bool:
         if not self._active:
@@ -209,7 +269,9 @@ class ByteLatchProcessor(LogitsProcessor):
             if self._allow_opt_out:
                 enabled = False
             elif not self._opt_out_warned:
-                logger.warning("Request attempted opt-out while allow_opt_out=false; enforcing guard.")
+                logger.warning(
+                    "Request attempted opt-out while allow_opt_out=false; enforcing guard."
+                )
                 self._opt_out_warned = True
         self.enabled_np[req_idx] = enabled
         self.enabled_cpu[req_idx] = enabled
@@ -217,9 +279,24 @@ class ByteLatchProcessor(LogitsProcessor):
             latch_mask = 0
             for rid in extra.get("bytelatch_unlocked_rules", ()):
                 bit = self._choreo_id_to_bit.get(rid)
-                if bit is not None:
-                    latch_mask |= bit
+                if bit is None:
+                    raise ValueError(
+                        f"Unknown require_prior rule ID in bytelatch_unlocked_rules: {rid!r}"
+                    )
+                latch_mask |= bit
             self.init_latches_cpu[req_idx] = latch_mask
+        elif extra.get("bytelatch_unlocked_rules"):
+            raise ValueError(
+                "extra_args['bytelatch_unlocked_rules'] passed, "
+                "but policy has no require_prior rules"
+            )
+        trace_id = extra.get("bytelatch_trace_id")
+        tenant_id = extra.get("bytelatch_tenant_id")
+        if trace_id is not None or tenant_id is not None:
+            self.telemetry_exporter.set_audit_context(
+                trace_id=str(trace_id) if trace_id is not None else None,
+                tenant_id=str(tenant_id) if tenant_id is not None else None,
+            )
         self.dirty_np[req_idx] = True
         return enabled
 
@@ -246,7 +323,9 @@ class ByteLatchProcessor(LogitsProcessor):
                 and self.slot_block_states is not None
             ):
                 self.init_latches_gpu.copy_(self.init_latches_cpu, non_blocking=True)
-                self.slot_latches.index_copy_(0, idx_gpu, self.init_latches_gpu.index_select(0, idx_gpu))
+                self.slot_latches.index_copy_(
+                    0, idx_gpu, self.init_latches_gpu.index_select(0, idx_gpu)
+                )
                 for r_idx, rule in enumerate(self.guard.choreo_rules):
                     self.slot_prior_states[r_idx].index_fill_(0, idx_gpu, rule.prior_start_text)
                     self.slot_block_states[r_idx].index_fill_(0, idx_gpu, rule.block_start_text)
@@ -315,6 +394,17 @@ class ByteLatchProcessor(LogitsProcessor):
         if self._row_states_buf is None or self._row_states_buf.shape[0] < row_states.shape[0]:
             self._row_states_buf = row_states
         triton_kernels.apply_ban_mask(logits, row_states, self.guard)
+        if self.guard.soft_penalty > 0.0:
+            triton_kernels.apply_soft_penalty(
+                logits,
+                row_states,
+                self.guard.soft_penalty,
+                self.guard.prefix_pen_offsets,
+                self.guard.prefix_pen_tids,
+                self.guard.prefix_pen_ratios,
+                self.guard.vocab_size,
+                self.guard.num_states,
+            )
 
         # 3. Apply v0.3 conditional require_prior masks for all currently-locked rules.
         if (
@@ -336,6 +426,19 @@ class ByteLatchProcessor(LogitsProcessor):
                     self.guard.vocab_size,
                     rule.block_num_states,
                 )
+                if self.guard.soft_penalty > 0.0:
+                    triton_kernels.apply_soft_penalty(
+                        logits,
+                        row_b_states,
+                        self.guard.soft_penalty,
+                        rule.block_prefix_pen_offsets,
+                        rule.block_prefix_pen_tids,
+                        rule.block_prefix_pen_ratios,
+                        self.guard.vocab_size,
+                        rule.block_num_states,
+                        row_latches=row_latches,
+                        rule_idx=r_idx,
+                    )
 
         # 4. Evaluate v0.2 rolling Shannon entropy circuit breaker on GPU.
         if (
