@@ -50,7 +50,7 @@ fn main() {
                 },
             );
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let est_mib = (dfa.num_states * ((152_064 + 31) / 32) * 4) as f64 / (1024.0 * 1024.0);
+            let est_mib = (dfa.num_states * 152_064_usize.div_ceil(32) * 4) as f64 / (1024.0 * 1024.0);
             println!(
                 "OK  {} (v{}, sha256={}, {:.2} ms)",
                 path.display(),

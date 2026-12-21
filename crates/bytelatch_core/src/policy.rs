@@ -8,8 +8,11 @@ use yaml_rust2::yaml::Hash as YamlHash;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::choreography::{ChoreoScope, RequirePriorRule, MAX_CHOREO_RULES};
+use crate::conditionals::{ConditionalRule, MAX_CONDITIONAL_RULES};
 use crate::entropy::{EntropyConfig, EntropyUnit, MAX_ENTROPY_WINDOW};
 use crate::lgb::DeadEndMode;
+use crate::packs::{get_pack, valid_pack_names};
+use crate::recovery::{GuardMode, RecoveryAction};
 use crate::regex::parse_regex;
 
 pub const MAX_POLICY_FILE_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -72,9 +75,13 @@ impl Default for Limits {
 #[derive(Debug, Clone)]
 pub struct Policy {
     pub version: String,
+    pub mode: GuardMode,
     pub block: BlockRules,
+    pub block_action: RecoveryAction,
     pub entropy: EntropyConfig,
+    pub entropy_action: RecoveryAction,
     pub require_prior: Vec<RequirePriorRule>,
+    pub conditionals: Vec<ConditionalRule>,
     pub soft_penalty: f32,
     pub allow_opt_out: bool,
     pub on_dead_end: DeadEndMode,
@@ -256,7 +263,140 @@ fn req_usize(
     }
 }
 
-/// Parse and strictly validate a `guard.yml` v0.1-v0.4 YAML string using safe pure-Rust `yaml-rust2`.
+fn parse_action(
+    map: &YamlHash,
+    default_action: RecoveryAction,
+    allow_mask: bool,
+    prefix: &str,
+) -> Result<RecoveryAction, String> {
+    match map_get(map, "action") {
+        None => Ok(default_action),
+        Some(Yaml::String(s)) => match RecoveryAction::from_str(s) {
+            Some(RecoveryAction::Mask) if !allow_mask => Err(format!(
+                "{prefix}.action: 'mask' is not supported here (use 'force_eos' or 'log_only')"
+            )),
+            Some(a) => Ok(a),
+            None => Err(format!(
+                "{prefix}.action: must be 'mask', 'force_eos', or 'log_only'"
+            )),
+        },
+        Some(_) => Err(format!(
+            "{prefix}.action: must be 'mask', 'force_eos', or 'log_only'"
+        )),
+    }
+}
+
+fn parse_str_or_list(val: &Yaml, normalize_ws: bool, path: &str) -> Result<Vec<String>, String> {
+    let raw_items: Vec<&Yaml> = match val {
+        Yaml::String(_) => vec![val],
+        Yaml::Array(seq) => seq.iter().collect(),
+        _ => return Err(format!("{path}: expected string or list of strings")),
+    };
+    if raw_items.is_empty() {
+        return Err(format!("{path}: must not be empty"));
+    }
+    let mut out = Vec::with_capacity(raw_items.len());
+    let mut seen = HashSet::new();
+    for (j, item) in raw_items.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(format!("{path}[{j}]: must be a string"));
+        };
+        if s.contains('\0') {
+            return Err(format!("{path}[{j}]: must not contain NUL byte"));
+        }
+        if s.len() > MAX_WORD_BYTES {
+            return Err(format!("{path}[{j}]: exceeds {MAX_WORD_BYTES} UTF-8 bytes"));
+        }
+        if s.trim().is_empty() {
+            return Err(format!("{path}[{j}]: must not be empty or whitespace-only"));
+        }
+        let cleaned = if normalize_ws {
+            s.trim().to_string()
+        } else {
+            s.to_string()
+        };
+        if seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+        }
+    }
+    Ok(out)
+}
+
+fn expand_packs_and_exclude(
+    map: &YamlHash,
+    words_key: &str,
+    normalize_ws: bool,
+    case_sensitive: bool,
+    prefix: &str,
+) -> Result<Vec<String>, String> {
+    let packs_val = map_get(map, "packs");
+    let words_val = map_get(map, words_key);
+    if packs_val.is_none() && words_val.is_none() {
+        return Err(format!(
+            "{prefix}.{words_key}: required field is missing (or specify {prefix}.packs)"
+        ));
+    }
+
+    let mut combined: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(pv) = packs_val {
+        let pack_names = parse_str_or_list(pv, true, &format!("{prefix}.packs"))?;
+        for pname in pack_names {
+            let Some(pack) = get_pack(&pname) else {
+                return Err(format!(
+                    "{prefix}.packs: unknown pack '{pname}' (valid packs: {})",
+                    valid_pack_names()
+                ));
+            };
+            for &pat in pack.patterns {
+                let cleaned = if normalize_ws {
+                    pat.trim().to_string()
+                } else {
+                    pat.to_string()
+                };
+                if seen.insert(cleaned.clone()) {
+                    combined.push(cleaned);
+                }
+            }
+        }
+    }
+
+    if let Some(wv) = words_val {
+        let extra = parse_str_or_list(wv, normalize_ws, &format!("{prefix}.{words_key}"))?;
+        for w in extra {
+            if seen.insert(w.clone()) {
+                combined.push(w);
+            }
+        }
+    }
+
+    if let Some(ex_val) = map_get(map, "exclude") {
+        let excludes = parse_str_or_list(ex_val, normalize_ws, &format!("{prefix}.exclude"))?;
+        let ex_set: HashSet<String> = excludes
+            .into_iter()
+            .map(|s| if case_sensitive { s } else { s.to_ascii_lowercase() })
+            .collect();
+        combined.retain(|w| {
+            let key = if case_sensitive {
+                w.clone()
+            } else {
+                w.to_ascii_lowercase()
+            };
+            !ex_set.contains(&key)
+        });
+    }
+
+    if combined.is_empty() || combined.len() > MAX_WORDS {
+        return Err(format!(
+            "{prefix}: expanded pattern list must contain between 1 and {MAX_WORDS} entries (got {})",
+            combined.len()
+        ));
+    }
+    Ok(combined)
+}
+
+/// Parse and strictly validate a `guard.yml` v0.1-v0.6 YAML string using safe pure-Rust `yaml-rust2`.
 pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, String> {
     let raw_bytes = text.as_bytes();
     if raw_bytes.len() > MAX_POLICY_FILE_BYTES {
@@ -278,9 +418,11 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         root_map,
         &[
             "version",
+            "mode",
             "block",
             "entropy",
             "require_prior",
+            "conditionals",
             "soft_penalty",
             "request_overrides",
             "on_dead_end",
@@ -290,23 +432,33 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         "",
     )?;
 
-    // version: accept "0.1" through "0.5"
+    // version: accept "0.1" through "0.6"
     let version = match map_get(root_map, "version") {
         None => return Err("version: required field is missing".to_string()),
         Some(Yaml::Real(_)) | Some(Yaml::Integer(_)) => {
-            return Err("version: must be a string; quote the version: \"0.5\"".to_string());
+            return Err("version: must be a string; quote the version: \"0.6\"".to_string());
         }
-        Some(Yaml::String(s)) if matches!(s.as_str(), "0.1" | "0.2" | "0.3" | "0.4" | "0.5") => {
+        Some(Yaml::String(s))
+            if matches!(s.as_str(), "0.1" | "0.2" | "0.3" | "0.4" | "0.5" | "0.6") =>
+        {
             s.clone()
         }
         Some(Yaml::String(s)) => {
             return Err(format!(
-                "version: unsupported schema version '{s}' (supported: \"0.1\"..\"0.5\")"
+                "version: unsupported schema version '{s}' (supported: \"0.1\"..\"0.6\")"
             ));
         }
         Some(_) => {
-            return Err("version: must be a quoted string (e.g. \"0.5\")".to_string())
+            return Err("version: must be a quoted string (e.g. \"0.6\")".to_string())
         }
+    };
+
+    // mode (optional v0.6: enforce | log_only)
+    let mode = match map_get(root_map, "mode") {
+        None => GuardMode::Enforce,
+        Some(Yaml::String(s)) if s == "enforce" => GuardMode::Enforce,
+        Some(Yaml::String(s)) if s == "log_only" => GuardMode::LogOnly,
+        Some(_) => return Err("mode: must be 'enforce' or 'log_only'".to_string()),
     };
 
     // soft_penalty (optional v0.5 anti-garbling prefix-depth penalty >= 0.0)
@@ -325,6 +477,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
 
     // entropy (optional; supported in v0.2+)
     let mut entropy = EntropyConfig::default();
+    let mut entropy_action = RecoveryAction::ForceEos;
     if let Some(ent_val) = map_get(root_map, "entropy") {
         let Some(ent_map) = ent_val.as_hash() else {
             return Err("entropy: must be a mapping".to_string());
@@ -377,11 +530,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             4096,
             "entropy.min_output_tokens",
         )? as u32;
-        if let Some(act) = map_get(ent_map, "action") {
-            if act.as_str() != Some("force_eos") {
-                return Err("entropy.action: only 'force_eos' is supported in v0.2".to_string());
-            }
-        }
+        entropy_action = parse_action(ent_map, RecoveryAction::ForceEos, false, "entropy")?;
         let max_nats = match unit {
             EntropyUnit::Nats => max_val,
             EntropyUnit::Bits => max_val * std::f32::consts::LN_2,
@@ -407,41 +556,6 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                 rp_seq.len()
             ));
         }
-        let parse_str_or_list = |val: &Yaml, normalize_ws: bool, path: &str| -> Result<Vec<String>, String> {
-            let raw_items: Vec<&Yaml> = match val {
-                Yaml::String(_) => vec![val],
-                Yaml::Array(seq) => seq.iter().collect(),
-                _ => return Err(format!("{path}: expected string or list of strings")),
-            };
-            if raw_items.is_empty() {
-                return Err(format!("{path}: must not be empty"));
-            }
-            let mut out = Vec::with_capacity(raw_items.len());
-            let mut seen = HashSet::new();
-            for (j, item) in raw_items.iter().enumerate() {
-                let Some(s) = item.as_str() else {
-                    return Err(format!("{path}[{j}]: must be a string"));
-                };
-                if s.contains('\0') {
-                    return Err(format!("{path}[{j}]: must not contain NUL byte"));
-                }
-                if s.len() > MAX_WORD_BYTES {
-                    return Err(format!("{path}[{j}]: exceeds {MAX_WORD_BYTES} UTF-8 bytes"));
-                }
-                if s.trim().is_empty() {
-                    return Err(format!("{path}[{j}]: must not be empty or whitespace-only"));
-                }
-                let cleaned = if normalize_ws {
-                    s.trim().to_string()
-                } else {
-                    s.to_string()
-                };
-                if seen.insert(cleaned.clone()) {
-                    out.push(cleaned);
-                }
-            }
-            Ok(out)
-        };
 
         for (idx, item) in rp_seq.iter().enumerate() {
             let prefix = format!("require_prior[{idx}]");
@@ -460,6 +574,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                     "normalize_whitespace",
                     "word_boundary",
                     "scope",
+                    "action",
                 ],
                 &prefix,
             )?;
@@ -543,6 +658,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                     "{prefix}.block: required field is missing (provide 'block' or 'block_patterns')"
                 ));
             }
+            let action = parse_action(rmap, RecoveryAction::Mask, true, &prefix)?;
 
             require_prior.push(RequirePriorRule {
                 id,
@@ -561,11 +677,121 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
                     word_boundary,
                 },
                 scope,
+                action,
             });
         }
     }
 
-    // block (required unless entropy.enabled or require_prior is configured)
+    // conditionals (optional; supported in v0.6+)
+    let mut conditionals: Vec<ConditionalRule> = Vec::new();
+    if let Some(c_val) = map_get(root_map, "conditionals") {
+        let Some(c_seq) = c_val.as_vec() else {
+            return Err("conditionals: must be a list of rule mappings".to_string());
+        };
+        if c_seq.len() > MAX_CONDITIONAL_RULES {
+            return Err(format!(
+                "conditionals: at most {MAX_CONDITIONAL_RULES} rules supported (got {})",
+                c_seq.len()
+            ));
+        }
+        for (idx, item) in c_seq.iter().enumerate() {
+            let prefix = format!("conditionals[{idx}]");
+            let Some(cmap) = item.as_hash() else {
+                return Err(format!("{prefix}: must be a mapping"));
+            };
+            check_unknown_keys(
+                cmap,
+                &[
+                    "id",
+                    "when_inside",
+                    "block",
+                    "packs",
+                    "exclude",
+                    "case_sensitive",
+                    "normalize_whitespace",
+                    "word_boundary",
+                    "action",
+                ],
+                &prefix,
+            )?;
+            let id = match map_get(cmap, "id") {
+                None => format!("cond_{idx}"),
+                Some(Yaml::String(s)) if !s.trim().is_empty() && s.len() <= 256 => s.clone(),
+                Some(_) => return Err(format!("{prefix}.id: must be a non-empty string (<= 256 bytes)")),
+            };
+            let case_sensitive = req_bool(cmap, "case_sensitive", false, &format!("{prefix}.case_sensitive"))?;
+            let normalize_whitespace = req_bool(
+                cmap,
+                "normalize_whitespace",
+                true,
+                &format!("{prefix}.normalize_whitespace"),
+            )?;
+            let word_boundary = match map_get(cmap, "word_boundary") {
+                None => WordBoundary::None,
+                Some(Yaml::String(s)) if s == "none" => WordBoundary::None,
+                Some(Yaml::String(s)) if s == "left" => WordBoundary::Left,
+                Some(Yaml::String(s)) if s == "right" => WordBoundary::Right,
+                Some(Yaml::String(s)) if s == "both" => WordBoundary::Both,
+                Some(_) => {
+                    return Err(format!(
+                        "{prefix}.word_boundary: must be 'none', 'left', 'right', or 'both'"
+                    ))
+                }
+            };
+            let Some(wi_val) = map_get(cmap, "when_inside") else {
+                return Err(format!("{prefix}.when_inside: required mapping is missing"));
+            };
+            let Some(wi_map) = wi_val.as_hash() else {
+                return Err(format!("{prefix}.when_inside: must be a mapping"));
+            };
+            check_unknown_keys(wi_map, &["enter", "exit"], &format!("{prefix}.when_inside"))?;
+            let Some(enter_val) = map_get(wi_map, "enter") else {
+                return Err(format!("{prefix}.when_inside.enter: required field is missing"));
+            };
+            let Some(exit_val) = map_get(wi_map, "exit") else {
+                return Err(format!("{prefix}.when_inside.exit: required field is missing"));
+            };
+            let enter_words = parse_str_or_list(enter_val, normalize_whitespace, &format!("{prefix}.when_inside.enter"))?;
+            let exit_words = parse_str_or_list(exit_val, normalize_whitespace, &format!("{prefix}.when_inside.exit"))?;
+            let block_words = expand_packs_and_exclude(
+                cmap,
+                "block",
+                normalize_whitespace,
+                case_sensitive,
+                &prefix,
+            )?;
+            let action = parse_action(cmap, RecoveryAction::Mask, true, &prefix)?;
+
+            conditionals.push(ConditionalRule {
+                id,
+                enter: BlockRules {
+                    words: enter_words,
+                    patterns: Vec::new(),
+                    case_sensitive,
+                    normalize_whitespace,
+                    word_boundary: WordBoundary::None,
+                },
+                exit: BlockRules {
+                    words: exit_words,
+                    patterns: Vec::new(),
+                    case_sensitive,
+                    normalize_whitespace,
+                    word_boundary: WordBoundary::None,
+                },
+                block: BlockRules {
+                    words: block_words,
+                    patterns: Vec::new(),
+                    case_sensitive,
+                    normalize_whitespace,
+                    word_boundary,
+                },
+                action,
+            });
+        }
+    }
+
+    // block (required unless entropy.enabled, require_prior, or conditionals is configured)
+    let mut block_action = RecoveryAction::Mask;
     let block = if let Some(block_val) = map_get(root_map, "block") {
         let Some(block_map) = block_val.as_hash() else {
             return Err("block: must be a mapping".to_string());
@@ -575,13 +801,17 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             &[
                 "words",
                 "patterns",
+                "packs",
+                "exclude",
                 "case_sensitive",
                 "normalize_whitespace",
                 "word_boundary",
                 "match_leading_space",
+                "action",
             ],
             "block",
         )?;
+        block_action = parse_action(block_map, RecoveryAction::Mask, true, "block")?;
 
         let case_sensitive = req_bool(block_map, "case_sensitive", false, "block.case_sensitive")?;
         let normalize_whitespace = req_bool(
@@ -608,42 +838,17 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             }
         };
 
-        let mut words = Vec::new();
-        if let Some(words_val) = map_get(block_map, "words") {
-            let Some(words_seq) = words_val.as_vec() else {
-                return Err("block.words: must be a list of strings".to_string());
-            };
-            if words_seq.len() > MAX_WORDS {
-                return Err(format!("block.words: exceeds {MAX_WORDS} entries"));
-            }
-            let mut seen = HashSet::new();
-            for (idx, item) in words_seq.iter().enumerate() {
-                let Some(s) = item.as_str() else {
-                    return Err(format!("block.words[{idx}]: must be a string"));
-                };
-                if s.contains('\0') {
-                    return Err(format!("block.words[{idx}]: must not contain NUL byte"));
-                }
-                if s.len() > MAX_WORD_BYTES {
-                    return Err(format!(
-                        "block.words[{idx}]: exceeds {MAX_WORD_BYTES} UTF-8 bytes"
-                    ));
-                }
-                if s.trim().is_empty() {
-                    return Err(format!(
-                        "block.words[{idx}]: must not be empty or whitespace-only"
-                    ));
-                }
-                let cleaned = if normalize_whitespace {
-                    s.trim().to_string()
-                } else {
-                    s.to_string()
-                };
-                if seen.insert(cleaned.clone()) {
-                    words.push(cleaned);
-                }
-            }
-        }
+        let words = if map_get(block_map, "words").is_some() || map_get(block_map, "packs").is_some() {
+            expand_packs_and_exclude(
+                block_map,
+                "words",
+                normalize_whitespace,
+                case_sensitive,
+                "block",
+            )?
+        } else {
+            Vec::new()
+        };
 
         let mut patterns = Vec::new();
         if let Some(pats_val) = map_get(block_map, "patterns") {
@@ -670,9 +875,11 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         }
 
         if words.is_empty() && patterns.is_empty() {
-            return Err("block: must define at least one entry in 'words' or 'patterns'".to_string());
+            return Err(
+                "block: must define at least one entry in 'words', 'packs', or 'patterns'"
+                    .to_string(),
+            );
         }
-
         BlockRules {
             words,
             patterns,
@@ -680,7 +887,7 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
             normalize_whitespace,
             word_boundary,
         }
-    } else if entropy.enabled || !require_prior.is_empty() {
+    } else if entropy.enabled || !require_prior.is_empty() || !conditionals.is_empty() {
         BlockRules {
             words: Vec::new(),
             patterns: Vec::new(),
@@ -690,7 +897,8 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
         }
     } else {
         return Err(
-            "block: required mapping is missing (or configure entropy / require_prior)".to_string(),
+            "block: required mapping is missing (or configure entropy / require_prior / conditionals)"
+                .to_string(),
         );
     };
 
@@ -795,9 +1003,13 @@ pub fn parse_policy(text: &str, source_path: Option<&str>) -> Result<Policy, Str
     let digest = sha256(raw_bytes);
     Ok(Policy {
         version,
+        mode,
         block,
+        block_action,
         entropy,
+        entropy_action,
         require_prior,
+        conditionals,
         soft_penalty,
         allow_opt_out,
         on_dead_end,

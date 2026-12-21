@@ -35,6 +35,8 @@ _KIND_NAMES: dict[int, str] = {
     3: "entropy_trip",
     4: "choreo_unlock",
     5: "choreo_lock",
+    6: "log_only_blocked",
+    7: "conditional_blocked",
 }
 
 _UNLOCK_SOURCES: dict[int, str] = {
@@ -95,6 +97,8 @@ class TelemetryCounters:
     entropy_trips_total: int
     choreo_unlocks_total: int
     dropped_events_total: int
+    log_only_interventions_total: int = 0
+    conditional_blocks_total: int = 0
 
     def to_dict(self) -> dict[str, int]:
         return asdict(self)
@@ -114,6 +118,12 @@ class TelemetryCounters:
             "# HELP bytelatch_choreo_unlocks_total Total require_prior latch unlocks.",
             "# TYPE bytelatch_choreo_unlocks_total counter",
             f"bytelatch_choreo_unlocks_total {self.choreo_unlocks_total}",
+            "# HELP bytelatch_log_only_interventions_total Total log_only interventions logged without mutating logits.",
+            "# TYPE bytelatch_log_only_interventions_total counter",
+            f"bytelatch_log_only_interventions_total {self.log_only_interventions_total}",
+            "# HELP bytelatch_conditional_blocks_total Total conditional-context rule interventions.",
+            "# TYPE bytelatch_conditional_blocks_total counter",
+            f"bytelatch_conditional_blocks_total {self.conditional_blocks_total}",
             "# HELP bytelatch_dropped_events_total Telemetry ring buffer overflow drops.",
             "# TYPE bytelatch_dropped_events_total counter",
             f"bytelatch_dropped_events_total {self.dropped_events_total}",
@@ -147,6 +157,10 @@ def _decode_event(
             "rule_idx": p_id,
             "source": _UNLOCK_SOURCES.get(s_id, "unknown"),
         }
+    elif kind == "log_only_blocked":
+        detail = {"would_block_token_id": p_id, "context_id": s_id}
+    elif kind == "conditional_blocked":
+        detail = {"blocked_token_id": p_id, "rule_idx": s_id}
     return TelemetryEvent(
         seq=int(raw.seq),
         timestamp_ns=int(raw.timestamp_ns),
@@ -168,6 +182,8 @@ def _counters_from_raw(raw: LgTelemetryCounters) -> TelemetryCounters:
         entropy_trips_total=int(raw.entropy_trips_total),
         choreo_unlocks_total=int(raw.choreo_unlocks_total),
         dropped_events_total=int(raw.dropped_events_total),
+        log_only_interventions_total=int(raw.log_only_interventions_total),
+        conditional_blocks_total=int(raw.conditional_blocks_total),
     )
 
 

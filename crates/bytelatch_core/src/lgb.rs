@@ -2,10 +2,14 @@
 //! `csrc/include/bytelatch.h` and `src/bytelatch/format_lgb.py`).
 
 use crate::choreography::{
-    deserialize_choreo_section, serialize_choreo_section, CompiledChoreoRule,
+    deserialize_choreo_section_with_len, serialize_choreo_section, CompiledChoreoRule,
 };
 use crate::compiler::{compile_prefix_penalties, compute_state_depths};
+use crate::conditionals::{
+    deserialize_conditionals_section, serialize_conditionals_section, CompiledConditionalRule,
+};
 use crate::entropy::{EntropyConfig, EntropyUnit, MAX_ENTROPY_WINDOW};
+use crate::recovery::{GuardMode, RecoveryAction};
 
 pub const LG_HEADER_BYTES: usize = 128;
 pub const LG_FORMAT_VERSION: u32 = 1;
@@ -14,6 +18,10 @@ pub const LG_FLAG_ALLOW_OPT_OUT: u32 = 0x2;
 pub const LG_FLAG_HAS_ENTROPY: u32 = 0x4;
 pub const LG_FLAG_HAS_CHOREO: u32 = 0x8;
 pub const LG_FLAG_HAS_SOFT_PENALTY: u32 = 0x10;
+pub const LG_FLAG_LOG_ONLY: u32 = 0x20;
+pub const LG_FLAG_HAS_CONDITIONALS: u32 = 0x40;
+pub const LG_FLAG_HAS_RECOVERY: u32 = 0x80;
+const RECOVERY_MAGIC: u32 = 0x3143_4552; // "REC1" little-endian
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,9 +73,13 @@ pub struct OwnedGuard {
     pub eos_token_id: i32,
     pub on_dead_end: DeadEndMode,
     pub allow_opt_out: bool,
+    pub mode: GuardMode,
+    pub block_action: RecoveryAction,
     pub entropy: EntropyConfig,
+    pub entropy_action: RecoveryAction,
     pub soft_penalty: f32,
     pub choreo_rules: Vec<CompiledChoreoRule>,
+    pub conditional_rules: Vec<CompiledConditionalRule>,
     pub policy_sha256_16: [u8; 16],
     pub vocab_sha256_16: [u8; 16],
     pub delta: Vec<i32>,
@@ -96,17 +108,44 @@ impl OwnedGuard {
         let off_tok_offsets = align64(off_accept + s);
         let off_tok_bytes = align64(off_tok_offsets + (v + 1) * 4);
         let off_ban_bits = align64(off_tok_bytes + n);
-        let off_choreo = align64(off_ban_bits + s * w * 4);
+        let mut cursor = align64(off_ban_bits + s * w * 4);
         let choreo_bytes = if !self.choreo_rules.is_empty() {
             serialize_choreo_section(&self.choreo_rules)
         } else {
             Vec::new()
         };
-        let total_file_bytes = if !choreo_bytes.is_empty() {
-            align64(off_choreo + choreo_bytes.len())
+        let off_choreo = cursor;
+        if !choreo_bytes.is_empty() {
+            cursor = align64(cursor + choreo_bytes.len());
+        }
+
+        let cond_bytes = if !self.conditional_rules.is_empty() {
+            serialize_conditionals_section(&self.conditional_rules)
         } else {
-            off_choreo
+            Vec::new()
         };
+        let off_cond = cursor;
+        if !cond_bytes.is_empty() {
+            cursor = align64(cursor + cond_bytes.len());
+        }
+
+        let has_recovery = self.block_action != RecoveryAction::Mask
+            || self.entropy_action != RecoveryAction::ForceEos;
+        let recovery_bytes = if has_recovery {
+            let mut rb = Vec::with_capacity(12);
+            rb.extend_from_slice(&RECOVERY_MAGIC.to_le_bytes());
+            rb.extend_from_slice(&(self.block_action as u32).to_le_bytes());
+            rb.extend_from_slice(&(self.entropy_action as u32).to_le_bytes());
+            rb
+        } else {
+            Vec::new()
+        };
+        let off_recovery = cursor;
+        if !recovery_bytes.is_empty() {
+            cursor = align64(cursor + recovery_bytes.len());
+        }
+
+        let total_file_bytes = cursor;
 
         let mut buf = vec![0u8; total_file_bytes];
         buf[0..8].copy_from_slice(b"LGB1\0\0\0\0");
@@ -131,6 +170,15 @@ impl OwnedGuard {
         }
         if !choreo_bytes.is_empty() {
             flags |= LG_FLAG_HAS_CHOREO;
+        }
+        if self.mode == GuardMode::LogOnly {
+            flags |= LG_FLAG_LOG_ONLY;
+        }
+        if !cond_bytes.is_empty() {
+            flags |= LG_FLAG_HAS_CONDITIONALS;
+        }
+        if !recovery_bytes.is_empty() {
+            flags |= LG_FLAG_HAS_RECOVERY;
         }
         buf[12..16].copy_from_slice(&flags.to_le_bytes());
         buf[16..20].copy_from_slice(&self.num_states.to_le_bytes());
@@ -171,6 +219,12 @@ impl OwnedGuard {
         if !choreo_bytes.is_empty() {
             buf[off_choreo..off_choreo + choreo_bytes.len()].copy_from_slice(&choreo_bytes);
         }
+        if !cond_bytes.is_empty() {
+            buf[off_cond..off_cond + cond_bytes.len()].copy_from_slice(&cond_bytes);
+        }
+        if !recovery_bytes.is_empty() {
+            buf[off_recovery..off_recovery + recovery_bytes.len()].copy_from_slice(&recovery_bytes);
+        }
 
         buf
     }
@@ -201,7 +255,10 @@ impl OwnedGuard {
                 | LG_FLAG_ALLOW_OPT_OUT
                 | LG_FLAG_HAS_ENTROPY
                 | LG_FLAG_HAS_CHOREO
-                | LG_FLAG_HAS_SOFT_PENALTY))
+                | LG_FLAG_HAS_SOFT_PENALTY
+                | LG_FLAG_LOG_ONLY
+                | LG_FLAG_HAS_CONDITIONALS
+                | LG_FLAG_HAS_RECOVERY))
             != 0
         {
             return Err(LgStatus::ErrCorruptBounds);
@@ -327,20 +384,57 @@ impl OwnedGuard {
             ban_bits.push(u32::from_le_bytes(chunk.try_into().unwrap()));
         }
 
+        let mut ext_cur = align64(off_ban_bits + sz_ban);
         let mut choreo_rules = if (flags & LG_FLAG_HAS_CHOREO) != 0 {
-            let off_choreo = align64(off_ban_bits + sz_ban);
-            if off_choreo >= total_file_bytes {
+            if ext_cur >= total_file_bytes {
                 return Err(LgStatus::ErrCorruptBounds);
             }
-            deserialize_choreo_section(
-                &buf[off_choreo..total_file_bytes],
+            let (rules, used) = deserialize_choreo_section_with_len(
+                &buf[ext_cur..total_file_bytes],
                 w,
                 eos_token_id,
                 verify_tables,
             )
-            .map_err(|_| LgStatus::ErrCorruptBounds)?
+            .map_err(|_| LgStatus::ErrCorruptBounds)?;
+            ext_cur = align64(ext_cur + used);
+            rules
         } else {
             Vec::new()
+        };
+
+        let mut conditional_rules = if (flags & LG_FLAG_HAS_CONDITIONALS) != 0 {
+            if ext_cur >= total_file_bytes {
+                return Err(LgStatus::ErrCorruptBounds);
+            }
+            let (rules, used) = deserialize_conditionals_section(
+                &buf[ext_cur..total_file_bytes],
+                w,
+                eos_token_id,
+                verify_tables,
+            )
+            .map_err(|_| LgStatus::ErrCorruptBounds)?;
+            ext_cur = align64(ext_cur + used);
+            rules
+        } else {
+            Vec::new()
+        };
+
+        let (block_action, entropy_action) = if (flags & LG_FLAG_HAS_RECOVERY) != 0 {
+            if ext_cur + 12 > total_file_bytes {
+                return Err(LgStatus::ErrCorruptBounds);
+            }
+            let rdata = &buf[ext_cur..ext_cur + 12];
+            let magic = u32::from_le_bytes(rdata[0..4].try_into().unwrap());
+            if magic != RECOVERY_MAGIC {
+                return Err(LgStatus::ErrCorruptBounds);
+            }
+            let ba = RecoveryAction::from_u32(u32::from_le_bytes(rdata[4..8].try_into().unwrap()))
+                .ok_or(LgStatus::ErrCorruptBounds)?;
+            let ea = RecoveryAction::from_u32(u32::from_le_bytes(rdata[8..12].try_into().unwrap()))
+                .ok_or(LgStatus::ErrCorruptBounds)?;
+            (ba, ea)
+        } else {
+            (RecoveryAction::Mask, RecoveryAction::ForceEos)
         };
 
         let prefix_penalties = if soft_penalty > 0.0 {
@@ -352,6 +446,24 @@ impl OwnedGuard {
                 start_mid as usize,
             );
             for rule in &mut choreo_rules {
+                let r_depths = compute_state_depths(
+                    &rule.block_delta,
+                    &rule.block_accept,
+                    rule.block_num_states as usize,
+                    rule.block_start_text as usize,
+                    rule.block_start_text as usize,
+                );
+                rule.block_prefix_penalties = compile_prefix_penalties(
+                    &rule.block_delta,
+                    &rule.block_accept,
+                    &r_depths,
+                    &tok_offsets,
+                    &tok_bytes,
+                    rule.block_num_states as usize,
+                    v,
+                );
+            }
+            for rule in &mut conditional_rules {
                 let r_depths = compute_state_depths(
                     &rule.block_delta,
                     &rule.block_accept,
@@ -419,9 +531,17 @@ impl OwnedGuard {
                 DeadEndMode::Eos
             },
             allow_opt_out: (flags & LG_FLAG_ALLOW_OPT_OUT) != 0,
+            mode: if (flags & LG_FLAG_LOG_ONLY) != 0 {
+                GuardMode::LogOnly
+            } else {
+                GuardMode::Enforce
+            },
+            block_action,
             entropy,
+            entropy_action,
             soft_penalty,
             choreo_rules,
+            conditional_rules,
             policy_sha256_16,
             vocab_sha256_16,
             delta,

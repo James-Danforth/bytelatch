@@ -11,6 +11,7 @@ use std::path::Path;
 
 use crate::choreography::compile_choreo_rules;
 use crate::compiler::{compile_ban_bits, compile_prefix_penalties, compute_state_depths};
+use crate::conditionals::compile_conditional_rules;
 use crate::dfa::{compile_dfa, normalize_policy};
 use crate::lgb::OwnedGuard;
 use crate::policy::{sha256, Policy};
@@ -62,8 +63,8 @@ fn scalar_size(vtype: u32) -> Option<usize> {
     match vtype {
         0 | 1 | 7 => Some(1),  // UINT8, INT8, BOOL
         2 | 3 => Some(2),      // UINT16, INT16
-        4 | 5 | 6 => Some(4),  // UINT32, INT32, FLOAT32
-        10 | 11 | 12 => Some(8), // UINT64, INT64, FLOAT64
+        4..=6 => Some(4),   // UINT32, INT32, FLOAT32
+        10..=12 => Some(8), // UINT64, INT64, FLOAT64
         _ => None,
     }
 }
@@ -411,6 +412,15 @@ pub fn compile_guard_rust(policy: &Policy, vocab: &VocabBytes) -> Result<OwnedGu
         policy.soft_penalty,
     )?;
 
+    let conditional_rules = compile_conditional_rules(
+        &policy.conditionals,
+        &vocab.tok_offsets,
+        &vocab.tok_bytes,
+        v,
+        policy.limits.max_dfa_states,
+        policy.soft_penalty,
+    )?;
+
     let prefix_penalties = if policy.soft_penalty > 0.0 {
         let depths = compute_state_depths(
             &dfa.delta,
@@ -454,9 +464,13 @@ pub fn compile_guard_rust(policy: &Policy, vocab: &VocabBytes) -> Result<OwnedGu
         eos_token_id: vocab.eos_token_id,
         on_dead_end: policy.on_dead_end,
         allow_opt_out: policy.allow_opt_out,
+        mode: policy.mode,
+        block_action: policy.block_action,
         entropy: policy.entropy,
+        entropy_action: policy.entropy_action,
         soft_penalty: policy.soft_penalty,
         choreo_rules,
+        conditional_rules,
         policy_sha256_16: pol16,
         vocab_sha256_16: voc16,
         delta: dfa.delta,

@@ -21,6 +21,8 @@ pub enum LgEventKind {
     EntropyTrip = 3,
     ChoreoUnlock = 4,
     ChoreoLock = 5,
+    LogOnlyBlocked = 6,
+    ConditionalBlocked = 7,
 }
 
 /// 32-byte `#[repr(C)]` event record stored in the lock-free ring buffer.
@@ -46,6 +48,8 @@ pub struct LgTelemetryCounters {
     pub entropy_trips_total: u64,
     pub choreo_unlocks_total: u64,
     pub dropped_events_total: u64,
+    pub log_only_interventions_total: u64,
+    pub conditional_blocks_total: u64,
 }
 
 /// Single-producer / single-consumer (or low-contention atomic) bounded ring buffer.
@@ -58,6 +62,8 @@ pub struct TelemetryRing {
     entropy_trips_total: AtomicU64,
     choreo_unlocks_total: AtomicU64,
     dropped_events_total: AtomicU64,
+    log_only_interventions_total: AtomicU64,
+    conditional_blocks_total: AtomicU64,
     slots: Box<[UnsafeCell<LgTelemetryEvent>]>,
 }
 
@@ -88,6 +94,8 @@ impl TelemetryRing {
             entropy_trips_total: AtomicU64::new(0),
             choreo_unlocks_total: AtomicU64::new(0),
             dropped_events_total: AtomicU64::new(0),
+            log_only_interventions_total: AtomicU64::new(0),
+            conditional_blocks_total: AtomicU64::new(0),
             slots: v.into_boxed_slice(),
         }
     }
@@ -134,6 +142,14 @@ impl TelemetryRing {
                 self.choreo_unlocks_total.fetch_add(1, Ordering::Relaxed);
             }
             LgEventKind::ChoreoLock => {}
+            LgEventKind::LogOnlyBlocked => {
+                self.log_only_interventions_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            LgEventKind::ConditionalBlocked => {
+                self.conditional_blocks_total.fetch_add(1, Ordering::Relaxed);
+                self.interventions_total.fetch_add(1, Ordering::Relaxed);
+            }
         }
 
         if !self.is_enabled() {
@@ -191,6 +207,8 @@ impl TelemetryRing {
             entropy_trips_total: self.entropy_trips_total.load(Ordering::Relaxed),
             choreo_unlocks_total: self.choreo_unlocks_total.load(Ordering::Relaxed),
             dropped_events_total: self.dropped_events_total.load(Ordering::Relaxed),
+            log_only_interventions_total: self.log_only_interventions_total.load(Ordering::Relaxed),
+            conditional_blocks_total: self.conditional_blocks_total.load(Ordering::Relaxed),
         }
     }
 
@@ -203,5 +221,7 @@ impl TelemetryRing {
         self.entropy_trips_total.store(0, Ordering::Relaxed);
         self.choreo_unlocks_total.store(0, Ordering::Relaxed);
         self.dropped_events_total.store(0, Ordering::Relaxed);
+        self.log_only_interventions_total.store(0, Ordering::Relaxed);
+        self.conditional_blocks_total.store(0, Ordering::Relaxed);
     }
 }

@@ -140,7 +140,18 @@ def test_llamacpp_and_sglang_adapters() -> None:
     assert len(sg.to_str()) < 256
 
 
-def test_vllm_adapter_import_light_and_validate_params() -> None:
+def test_vllm_adapter_import_light_and_validate_params(tmp_path: Path) -> None:
+    pol_path = tmp_path / "vllm_guard.yml"
+    pol_path.write_text(
+        'version: "0.6"\n'
+        'block:\n  words: ["DROP TABLE"]\n'
+        'require_prior:\n'
+        '  - id: auth_before_transfer\n'
+        '    block: "transfer_funds"\n'
+        '    scope: external\n'
+        'request_overrides:\n  allow_opt_out: false\n',
+        encoding="utf-8",
+    )
     code = """
 import sys, types
 from abc import ABC, abstractmethod
@@ -168,6 +179,11 @@ for heavy in ("torch", "triton", "transformers", "xgrammar"):
 ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_enabled": True}))
 ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": ["auth_before_transfer"]}))
 try:
+    ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": ["unknown_rule"]}))
+    raise AssertionError("Expected unknown rule ID rejection")
+except ValueError as e:
+    assert "Unknown" in str(e)
+try:
     ByteLatchProcessor.validate_params(SimpleNamespace(extra_args={"bytelatch_unlocked_rules": "not_a_list"}))
     raise AssertionError("Expected invalid bytelatch_unlocked_rules rejection")
 except ValueError as e:
@@ -180,7 +196,7 @@ except ValueError as e:
 """
     env = os.environ.copy()
     env["PYTHONPATH"] = SRC_DIR
-    env["BYTELATCH_POLICY"] = str(EXAMPLE_POLICY)
+    env["BYTELATCH_POLICY"] = str(pol_path)
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env)
     assert res.returncode == 0, f"stderr:\n{res.stderr}\nstdout:\n{res.stdout}"
 

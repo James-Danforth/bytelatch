@@ -58,6 +58,38 @@ class _LgGuardInfo(ctypes.Structure):
         ("num_choreo_rules", ctypes.c_uint32),
         ("soft_penalty", ctypes.c_float),
         ("policy_sha256_16", ctypes.c_uint8 * 16),
+        ("log_only", ctypes.c_bool),
+        ("num_conditional_rules", ctypes.c_uint32),
+        ("block_recovery_action", ctypes.c_uint32),
+        ("entropy_recovery_action", ctypes.c_uint32),
+    ]
+
+
+class ConditionalState(ctypes.Structure):
+    """Per-stream v0.6 `conditionals` context state (matches Rust `#[repr(C)] ConditionalState`)."""
+
+    _fields_ = [
+        ("active_mask", ctypes.c_uint32),
+        ("num_rules", ctypes.c_uint32),
+        ("enter_states", ctypes.c_int32 * 32),
+        ("exit_states", ctypes.c_int32 * 32),
+        ("block_states", ctypes.c_int32 * 32),
+        ("trigger_count", ctypes.c_uint64),
+    ]
+
+    def is_active(self, rule_idx: int) -> bool:
+        if rule_idx < 0 or rule_idx >= 32:
+            return False
+        return bool((int(self.active_mask) >> rule_idx) & 1)
+
+
+class LgApplyOutcome(ctypes.Structure):
+    """Result struct from `lg_rust_apply_full_f32`."""
+
+    _fields_ = [
+        ("masked_count", ctypes.c_size_t),
+        ("forced_eos", ctypes.c_bool),
+        ("log_only_triggered", ctypes.c_bool),
     ]
 
 
@@ -100,6 +132,8 @@ class LgTelemetryCounters(ctypes.Structure):
         ("entropy_trips_total", ctypes.c_uint64),
         ("choreo_unlocks_total", ctypes.c_uint64),
         ("dropped_events_total", ctypes.c_uint64),
+        ("log_only_interventions_total", ctypes.c_uint64),
+        ("conditional_blocks_total", ctypes.c_uint64),
     ]
 
 
@@ -333,6 +367,58 @@ def get_lib() -> ctypes.CDLL:
     ]
     lib.lg_rust_guard_prefix_penalties_copy.restype = ctypes.c_int32
 
+    lib.lg_rust_cond_reset.argtypes = [ctypes.c_void_p, ctypes.POINTER(ConditionalState)]
+    lib.lg_rust_cond_reset.restype = None
+
+    lib.lg_rust_cond_accept_token.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ConditionalState),
+        ctypes.c_int32,
+    ]
+    lib.lg_rust_cond_accept_token.restype = None
+
+    lib.lg_rust_cond_accept_tokens.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ConditionalState),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.lg_rust_cond_accept_tokens.restype = None
+
+    lib.lg_rust_cond_rule_id.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_LgByteBuf),
+    ]
+    lib.lg_rust_cond_rule_id.restype = ctypes.c_int32
+
+    lib.lg_rust_apply_full_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ChoreoState),
+        ctypes.POINTER(ConditionalState),
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(LgApplyOutcome),
+    ]
+    lib.lg_rust_apply_full_f32.restype = None
+
+    lib.lg_rust_entropy_step_v06_f32.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(EntropyState),
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.lg_rust_entropy_step_v06_f32.restype = ctypes.c_bool
+
+    lib.lg_rust_list_packs_json.argtypes = [ctypes.POINTER(_LgByteBuf)]
+    lib.lg_rust_list_packs_json.restype = ctypes.c_int32
+
     _LIB = lib
     return lib
 
@@ -376,6 +462,22 @@ def check_policy_yaml(yaml_text: str) -> tuple[int, bool]:
     finally:
         if err_buf.ptr:
             lib.lg_rust_bytes_free(err_buf)
+
+
+def list_packs() -> list[dict[str, Any]]:
+    """Return built-in Rust protection packs (`name`, `description`, `patterns`)."""
+    lib = get_lib()
+    buf = _LgByteBuf(0, 0, 0)
+    rc = int(lib.lg_rust_list_packs_json(ctypes.byref(buf)))
+    try:
+        if rc != 0 or not buf.ptr:
+            raise RuntimeError(f"Failed to query protection packs (status={rc})")
+        raw = ctypes.string_at(buf.ptr, buf.len).decode("utf-8")
+        data = json.loads(raw)
+        return list(data) if isinstance(data, list) else []
+    finally:
+        if buf.ptr:
+            lib.lg_rust_bytes_free(buf)
 
 
 def contains_banned_text(yaml_text: str, text: str | bytes) -> bool:
@@ -544,10 +646,28 @@ class RustGuard:
             "otel_enabled": True,
             "otel_service_name": "bytelatch",
         }
+        self.log_only: bool = bool(info.log_only)
+        self.num_conditional_rules: int = int(info.num_conditional_rules)
+        self.block_recovery_action: int = int(info.block_recovery_action)
+        self.entropy_recovery_action: int = int(info.entropy_recovery_action)
         self.choreo_rule_ids: tuple[str, ...] = tuple(
             self._read_choreo_rule_id(i) for i in range(self.num_choreo_rules)
         )
+        self.conditional_rule_ids: tuple[str, ...] = tuple(
+            self._read_cond_rule_id(i) for i in range(self.num_conditional_rules)
+        )
         self.dead_end_count: int = 0
+
+    def _read_cond_rule_id(self, rule_idx: int) -> str:
+        buf = _LgByteBuf(0, 0, 0)
+        rc = int(self._lib.lg_rust_cond_rule_id(self._handle, int(rule_idx), ctypes.byref(buf)))
+        try:
+            if rc != 0 or not buf.ptr:
+                return f"cond_{rule_idx}"
+            return ctypes.string_at(buf.ptr, buf.len).decode("utf-8", errors="replace")
+        finally:
+            if buf.ptr:
+                self._lib.lg_rust_bytes_free(buf)
 
     def _read_choreo_rule_id(self, rule_idx: int) -> str:
         buf = _LgByteBuf(0, 0, 0)
@@ -882,6 +1002,98 @@ class RustGuard:
             torch.from_numpy(tids_np).to(dev),
             torch.from_numpy(ratios_np).to(dev),
         )
+
+    def new_conditional_state(self) -> ConditionalState:
+        st = ConditionalState()
+        if self.num_conditional_rules > 0:
+            self._lib.lg_rust_cond_reset(self._handle, ctypes.byref(st))
+        return st
+
+    def reset_conditional_state(self, cond_state: ConditionalState) -> None:
+        if self.num_conditional_rules > 0:
+            self._lib.lg_rust_cond_reset(self._handle, ctypes.byref(cond_state))
+
+    def accept_conditional_token(self, cond_state: ConditionalState, token_id: int) -> None:
+        if self.num_conditional_rules > 0:
+            self._lib.lg_rust_cond_accept_token(self._handle, ctypes.byref(cond_state), int(token_id))
+
+    def accept_conditional_tokens(
+        self, cond_state: ConditionalState, token_ids: npt.NDArray[np.int32] | list[int]
+    ) -> None:
+        if self.num_conditional_rules == 0:
+            return
+        arr = np.ascontiguousarray(token_ids, dtype=np.int32)
+        if arr.size == 0:
+            return
+        self._lib.lg_rust_cond_accept_tokens(
+            self._handle, ctypes.byref(cond_state), arr.ctypes.data, int(arr.size)
+        )
+
+    def apply_full_1d(
+        self,
+        state: int,
+        logits: npt.NDArray[np.float32],
+        *,
+        choreo_state: ChoreoState | None = None,
+        cond_state: ConditionalState | None = None,
+        stream_idx: int = 0,
+        log_only_override: bool | None = None,
+    ) -> LgApplyOutcome:
+        arr = (
+            logits
+            if (logits.dtype == np.float32 and logits.flags.c_contiguous)
+            else np.ascontiguousarray(logits, dtype=np.float32)
+        )
+        c_dead = ctypes.c_uint64(self.dead_end_count)
+        outcome = LgApplyOutcome()
+        lo_ov = -1 if log_only_override is None else (1 if log_only_override else 0)
+        self._lib.lg_rust_apply_full_f32(
+            self._handle,
+            int(state),
+            ctypes.byref(choreo_state) if choreo_state is not None else None,
+            ctypes.byref(cond_state) if cond_state is not None else None,
+            int(stream_idx),
+            lo_ov,
+            arr.ctypes.data,
+            int(arr.shape[0]),
+            ctypes.byref(c_dead),
+            ctypes.byref(outcome),
+        )
+        self.dead_end_count = int(c_dead.value)
+        if arr is not logits:
+            logits[:] = arr
+        return outcome
+
+    def apply_entropy_v06_1d(
+        self,
+        entropy_state: EntropyState,
+        logits: npt.NDArray[np.float32],
+        *,
+        stream_idx: int = 0,
+        log_only_override: bool | None = None,
+    ) -> bool:
+        """Evaluate rolling entropy breaker with v0.6 log_only support."""
+        if not self.entropy_enabled:
+            return False
+        arr = (
+            logits
+            if (logits.dtype == np.float32 and logits.flags.c_contiguous)
+            else np.ascontiguousarray(logits, dtype=np.float32)
+        )
+        lo_ov = -1 if log_only_override is None else (1 if log_only_override else 0)
+        tripped = bool(
+            self._lib.lg_rust_entropy_step_v06_f32(
+                self._handle,
+                ctypes.byref(entropy_state),
+                int(stream_idx),
+                lo_ov,
+                arr.ctypes.data,
+                int(arr.shape[0]),
+            )
+        )
+        if arr is not logits:
+            logits[:] = arr
+        return tripped
 
     def to_device(self, device: torch.device | str) -> DeviceGuard:
         """Upload the 64B-aligned `.lgb` sections directly to a PyTorch device (CUDA/XPU/CPU)."""
