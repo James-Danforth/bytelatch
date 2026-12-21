@@ -165,10 +165,12 @@ class ByteLatchProcessor(LogitsProcessor):
             self.last_entropy = torch.zeros(m, dtype=torch.float32, device=device)
             self.entropy_trip_count = torch.zeros((1,), dtype=torch.int64, device=device)
 
-        # v0.4 Telemetry Bridge (bridges GPU interventions, dead-ends, entropy trips & choreo unlocks)
+        # v0.4 Telemetry Bridge (GPU interventions, dead-ends, entropy trips, choreo unlocks)
         from bytelatch.telemetry import TelemetryExporter
 
-        self.ban_intervention_count: torch.Tensor = torch.zeros((1,), dtype=torch.int64, device=device)
+        self.ban_intervention_count: torch.Tensor = torch.zeros(
+            (1,), dtype=torch.int64, device=device
+        )
         self.choreo_unlock_count: torch.Tensor = torch.zeros((1,), dtype=torch.int64, device=device)
         self.telemetry_exporter = TelemetryExporter(self.rust_guard, start_thread=False)
         self._last_gpu_interventions: int = 0
