@@ -19,9 +19,12 @@ pip install bytelatch
 
 Prebuilt native wheels bundle the compiled Rust engine (`bytelatch_core`) with zero Rust toolchain required for **Linux (`x86_64` & `aarch64` / AWS Graviton)**, **macOS (`arm64`)**, and **Windows (`amd64`)**.
 
-Validate a policy from the CLI right after installing:
+Validate, inspect packs, or scaffold a policy from the CLI right after installing:
 
 ```bash
+bytelatch packs
+bytelatch init --spec tools.json -o guard.yml --log-only
+bytelatch calibrate agent_logs.jsonl --guard guard.yml
 bytelatch check guard.yml
 bytelatch explain guard.yml --text "DROP TABLE users"
 ```
@@ -35,19 +38,25 @@ bytelatch explain guard.yml --text "DROP TABLE users"
 - **Stateful Action Choreography — `require_prior` (v0.3):** Up to 32 rules per policy stored in a single `u32` bit-latch register. Block sensitive tool calls (`transfer_funds`, `delete_user`, `exec_shell`) until a prerequisite is satisfied — including unspoofable **`scope: external`** rules that can *only* be unlocked programmatically by your host tool executor (100% immune to prompt injection and model hallucination). Includes an async off-hot-path `SemanticHook`.
 - **Zero-Sync Telemetry (v0.4):** Lock-free Rust ring buffer drained on a background thread into standard Python `logging` (`NullHandler`), optional local JSONL audit logs, **OpenTelemetry API** spans/counters (AWS CloudWatch ADOT, X-Ray, Datadog, Grafana), and Prometheus `/metrics` counters.
 - **Anti-Garbling Soft Penalties & SageMaker/Strands vLLM Parity (v0.5):** Optional `soft_penalty` gently steers models away from banned/locked prefixes *before* hitting the hard `-inf` wall (e.g., steering `transfer` → `authenticate_user` at Token 0 instead of truncating to `transfer_fund`), plus full GPU Triton v0.2/v0.3 parity and per-request HTTP `extra_args["bytelatch_unlocked_rules"]` for Strands Agents in AgentCore Runtime talking to SageMaker vLLM endpoints.
+- **Conditionals, Curated Protection Packs, `log_only` Mode & Spec/Log CLI (v0.6):**
+  - **Context-Gated `conditionals`:** Block patterns like `rm -rf` or `DROP TABLE` *only* inside `<tool_call>` / `run_shell` blocks while letting the model explain them safely in normal prose.
+  - **Curated Protection Packs (`packs:` + `exclude:`):** 5 air-gapped, ~50-pattern packs (`secrets`, `shell_destructive`, `sql_destructive`, `ssrf_internal`, `sensitive_paths`) that expand at compile time with zero runtime overhead and per-item `exclude:` opt-outs.
+  - **`log_only` Mode & Per-Rule Recovery Actions:** Roll out policies safely with global `mode: log_only` (or runtime `GuardSession(..., log_only=True)`) and per-rule `action: mask | force_eos | log_only`.
+  - **Onboarding CLI (`bytelatch init`, `bytelatch calibrate`, `bytelatch packs`):** Scaffold `guard.yml` dependent latches + conditionals directly from MCP, OpenAI, or OpenAPI tool specs, and calibrate `entropy.max_token_entropy` from agent logs (OpenAI logprobs, token entropies, or labeled Youden's J separation).
 - **Rust-First & Zero-CVE Core:** Policy parsing (`yaml-rust2`), DFA minimization, streaming GGUF header parsing, parallel `rayon` bitmask compilation, `.lgb` v1 serialization, and logit masking all execute natively in `crates/bytelatch_core` (plus header-only C99 `csrc/include/bytelatch.h` for pure C/C++ `llama.cpp`).
 
 ---
 
 ## Benchmarks
 
-Measured on real **`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`** (**151,936 tokens**, **100 banned phrases**, Windows x64 CPU via `python bench/bench_apply.py`):
+Measured on real **`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`** (**151,936 tokens**, Windows x64 CPU via `python bench/bench_apply.py` + v0.6 packs/conditionals harness):
 
 | Metric | Measured Result |
 |---|---|
-| Cold Rust compile (`guard.yml` + GGUF → 67 DFA states × 151,936 vocab) | **93.3 ms** (`1.21 MiB` ban table) |
-| CPU dense masking (`batch=1`, 151,936 vocab) | **p50 = 4.70 µs** · p95 = 5.20 µs · p99 = 9.60 µs |
-| CPU dense masking (`batch=16`, 151,936 vocab) | **p50 = 39.15 µs** · p95 = 42.91 µs · p99 = 47.60 µs |
+| Cold Rust compile (`guard.yml` 100 phrases + GGUF → 67 DFA states × 151,936 vocab) | **205.4 ms** (`1.21 MiB` ban table) |
+| CPU dense masking (`batch=1`, 151,936 vocab) | **p50 = 4.80 µs** · p95 = 11.70 µs · p99 = 12.80 µs |
+| CPU dense masking (`batch=16`, 151,936 vocab) | **p50 = 40.40 µs** · p95 = 56.83 µs · p99 = 92.49 µs |
+| v0.6 Packs + Conditionals (`secrets` + conditional `shell_destructive`, 100 patterns, `batch=1`) | **compile = 280.8 ms** · inactive **p50 = 6.00 µs** (p95 = 6.50 µs) · active **p50 = 7.70 µs** (p95 = 8.00 µs) |
 | Adversarial tokenization leak rate (`DROP Table`, `` `rm -rf` ``, `{"password`) | **0 / 3 leaks** (vs. naive `bad_words`: 1/3 leak; unguarded: 3/3 leaks) |
 
 ---
@@ -56,21 +65,34 @@ Measured on real **`Qwen2.5-0.5B-Instruct-Q4_K_M.gguf`** (**151,936 tokens**, **
 
 ### 1. Define `guard.yml`
 ```yaml
-version: "0.5"
+version: "0.6"
+mode: enforce                  # enforce | log_only
 soft_penalty: 4.0              # optional anti-garbling prefix-depth penalty (0.0 = off)
 
 block:
-  words: ["DROP TABLE", "rm -rf", "password"]
+  packs: ["secrets"]           # built-in 50-pattern packs (inspect via `bytelatch packs`)
+  words: ["password"]
+  exclude: ["AKIA"]            # opt out of specific pack entries
   case_sensitive: false
   normalize_whitespace: true
   word_boundary: left
+  action: mask                 # mask | force_eos | log_only
+
+conditionals:
+  - id: safe_shell_calls
+    when_inside:
+      enter: ["<tool_call>", "\"name\": \"run_shell\""]
+      exit: ["</tool_call>", "}"]
+    packs: ["shell_destructive"]
+    exclude: ["chmod -R 777"]
 
 entropy:
   enabled: true
-  max_token_entropy: 4.0
+  max_token_entropy: 4.0       # calibrate from logs via `bytelatch calibrate`
   unit: bits
   window_tokens: 6
   min_output_tokens: 8
+  action: force_eos            # force_eos | log_only
 
 require_prior:
   - id: auth_before_transfer

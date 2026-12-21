@@ -1,4 +1,4 @@
-# ByteLatch Developer Guide (v0.5)
+# ByteLatch Developer Guide (v0.6)
 
 ByteLatch is a Rust-native, framework-abstracted byte-level logit circuit breaker and stateful tool-gating latch engine that enforces deterministic safety rules directly on raw next-token logits before sampling.
 
@@ -8,9 +8,9 @@ ByteLatch is a Rust-native, framework-abstracted byte-level logit circuit breake
 
 | Layer | Location | Responsibility |
 |---|---|---|
-| **Rust Native Core** | `crates/bytelatch_core/` | `guard.yml` parser/validator (`policy.rs` via safe pure-Rust `yaml-rust2`), byte-DFA + Hopcroft minimizer (`dfa.rs`), streaming GGUF v2/v3 vocab reader (`gguf.rs`), parallel `rayon` bitmask & sparse prefix-depth penalty compiler (`compiler.rs`), `.lgb` v1 binary format (`lgb.rs`), Shannon entropy breaker (`entropy.rs`), 32-rule `require_prior` bit-latch engine (`choreography.rs`), lock-free telemetry ring buffer (`telemetry.rs`), in-place `f32` masking (`engine.rs`), C ABI (`ffi.rs`), and standalone CLI (`main.rs`). |
+| **Rust Native Core** | `crates/bytelatch_core/` | `guard.yml` parser/validator (`policy.rs` via safe pure-Rust `yaml-rust2`), curated protection packs (`packs.rs`), byte-DFA + Hopcroft minimizer (`dfa.rs`), streaming GGUF v2/v3 vocab reader (`gguf.rs`), parallel `rayon` bitmask & sparse prefix-depth penalty compiler (`compiler.rs`), `.lgb` v1 binary format (`lgb.rs`), Shannon entropy breaker (`entropy.rs`), 32-rule `require_prior` bit-latch engine (`choreography.rs`), 32-rule context-gated `conditionals` engine (`conditionals.rs`), `log_only` / recovery actions (`recovery.rs`), lock-free telemetry ring buffer (`telemetry.rs`), in-place `f32` masking (`engine.rs`), C ABI (`ffi.rs`), and standalone CLI (`main.rs`). |
 | **C99 Headers** | `csrc/include/bytelatch.h`, `bytelatch_llama.h` | Zero-dependency header-only `.lgb` reader & `llama_sampler_i` hook for pure C/C++ `llama.cpp`. |
-| **Python Package** | `src/bytelatch/` | Thin `ctypes` wrapper (`_rust.py`), `pip`-installed CLI (`cli.py`), multi-stream `GuardSession` (`session.py`), HF/vLLM/Tiktoken CSR extractor (`vocab.py`), async `SemanticHook` (`semantic.py`), background `TelemetryExporter` (`telemetry.py`), zero-sync GPU Triton kernels (`runtime/triton_kernels.py`), and framework adapters (`adapters/`). |
+| **Python Package** | `src/bytelatch/` | Thin `ctypes` wrapper (`_rust.py`), `pip`-installed CLI (`cli.py`), spec-to-guard generator (`init_gen.py`), log-based entropy calibrator (`calibrate.py`), multi-stream `GuardSession` (`session.py`), HF/vLLM/Tiktoken CSR extractor (`vocab.py`), async `SemanticHook` (`semantic.py`), background `TelemetryExporter` (`telemetry.py`), zero-sync GPU Triton kernels (`runtime/triton_kernels.py`), and framework adapters (`adapters/`). |
 
 **Design invariants:**
 - `import bytelatch` is strictly stdlib-only (never imports `torch`, `triton`, `transformers`, or initializes CUDA) and attaches `logging.NullHandler()` to `logging.getLogger("bytelatch")`.
@@ -21,32 +21,47 @@ ByteLatch is a Rust-native, framework-abstracted byte-level logit circuit breake
 
 ## 2. Policy Schema (`guard.yml`)
 
-A single `guard.yml` configures all five layers (any combination of `block`, `entropy`, and `require_prior` is valid):
+A single `guard.yml` configures all six layers (any combination of `block`, `conditionals`, `entropy`, and `require_prior` is valid):
 
 ```yaml
-version: "0.5"
+version: "0.6"
+
+# v0.6 — Global mode: enforce (default) | log_only (audit without mutating logits)
+mode: enforce
 
 # v0.5 — Anti-garbling prefix-depth soft logit penalty (0.0 = disabled; 4.0-16.0 steers away cleanly)
 soft_penalty: 4.0
 
-# v0.1 — Hard byte-level blocklist (catches all casing, whitespace, and BPE splits)
+# v0.1 + v0.6 — Hard byte-level blocklist with built-in packs, excludes, and recovery action
 block:
+  packs: ["secrets"]           # built-in ~50-pattern packs (`bytelatch packs`)
   words:
     - "DROP TABLE"
-    - "rm -rf"
     - "password"
+  exclude: ["AKIA"]            # optional removals from expanded packs
   case_sensitive: false
   normalize_whitespace: true
   word_boundary: left          # none | left
+  action: mask                 # mask | force_eos | log_only
 
-# v0.2 — Rolling Shannon Entropy Circuit Breaker (forces EOS on sustained uncertainty)
+# v0.6 — Context-gated conditionals (only enforce inside matching enter/exit spans)
+conditionals:
+  - id: no_rm_in_shell
+    when_inside:
+      enter: ["<tool_call>", "\"name\": \"run_shell\""]
+      exit: ["</tool_call>", "}"]
+    packs: ["shell_destructive"]
+    exclude: ["chmod -R 777"]
+    action: mask               # mask | force_eos | log_only
+
+# v0.2 + v0.6 — Rolling Shannon Entropy Circuit Breaker
 entropy:
   enabled: true
-  max_token_entropy: 4.0       # threshold in `unit` (set high or enabled: false to disable)
+  max_token_entropy: 4.0       # calibrate via `bytelatch calibrate <logs.jsonl>`
   unit: bits                   # bits | nats
   window_tokens: 6             # rolling mean window (1..64)
   min_output_tokens: 8         # grace period before breaker arms
-  action: force_eos
+  action: force_eos            # force_eos | log_only
 
 # v0.3 — Stateful Action Choreography (up to 32 rules in a u32 latch bitmask)
 require_prior:
@@ -58,6 +73,7 @@ require_prior:
   - id: auth_before_transfer
     block: "transfer_funds"    # `prior` is optional for scope: external
     scope: external            # unspoofable: only host code via unlock_rule() or HTTP extra_args
+    action: mask               # mask | force_eos | log_only
 
 # v0.4 — Zero-sync telemetry settings
 telemetry:
@@ -165,7 +181,7 @@ session.close()
 
 ByteLatch follows standard OSS Python library conventions (**libraries emit, applications route**):
 
-- **Hot path (~15 ns):** Rust appends 32-byte events (`top1_blocked`, `dead_end`, `entropy_trip`, `choreo_unlock`, `choreo_lock`) into a 4,096-slot lock-free ring buffer and updates atomic counters.
+- **Hot path (~15 ns):** Rust appends 32-byte events (`top1_blocked`, `dead_end`, `entropy_trip`, `choreo_unlock`, `choreo_lock`, `log_only_blocked`, `conditional_blocked`) into a 4,096-slot lock-free ring buffer and updates atomic counters.
 - **Background drainer (`session.enable_telemetry()`):** Polls every 50 ms on a daemon thread and emits to:
   1. `logging.getLogger("bytelatch")` (carries `NullHandler()` by default, propagating into your agent's log stream / AWS CloudWatch Logs),
   2. Optional separate local JSONL audit file (`file_path="guard_audit.jsonl"`),
@@ -178,6 +194,10 @@ ByteLatch follows standard OSS Python library conventions (**libraries emit, app
 
 ```bash
 # Installed automatically via `pip install bytelatch`
+bytelatch packs                                            # list built-in protection packs
+bytelatch packs secrets                                    # inspect exact patterns in a pack
+bytelatch init --spec tools.json -o guard.yml --log-only   # scaffold guard.yml from MCP/OpenAI/OpenAPI spec
+bytelatch calibrate agent_logs.jsonl --guard guard.yml     # calibrate entropy threshold from agent logs
 bytelatch check guard.yml
 bytelatch explain guard.yml --text "DROP TABLE users"
 bytelatch compile guard.yml --gguf path/to/model.gguf -o guard.lgb

@@ -1,8 +1,19 @@
 //! Sub-microsecond in-place logit masking and DFA stream advancement.
 
 use crate::choreography::{apply_choreo_dense_f32, ChoreoState};
+use crate::conditionals::{apply_conditionals_dense_f32, ConditionalState};
 use crate::lgb::{DeadEndMode, OwnedGuard};
+use crate::recovery::{argmax_finite, force_eos_logits, GuardMode, RecoveryAction};
 use crate::telemetry::{LgEventKind, TelemetryRing};
+
+/// Outcome of a full v0.6 `apply_full_f32` evaluation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LgApplyOutcome {
+    pub masked_count: usize,
+    pub forced_eos: bool,
+    pub log_only_triggered: bool,
+}
 
 /// Per-stream runtime state for incremental byte-DFA execution.
 #[repr(C)]
@@ -214,6 +225,285 @@ pub fn apply_dense_with_telemetry_f32(
     }
 
     masked
+}
+
+/// Full v0.6 dense `f32` evaluation supporting log-only mode, per-rule recovery actions
+/// (`mask`, `force_eos`, `log_only`), `require_prior`, and `conditionals`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_full_f32(
+    guard: &OwnedGuard,
+    stream: &mut LgStream,
+    choreo: Option<&ChoreoState>,
+    conditionals: Option<&mut ConditionalState>,
+    telemetry: Option<&TelemetryRing>,
+    stream_idx: u32,
+    log_only_override: Option<bool>,
+    logits: &mut [f32],
+) -> LgApplyOutcome {
+    let mut outcome = LgApplyOutcome::default();
+    let q = stream.state;
+    if q < 0 || q >= guard.num_states || logits.is_empty() {
+        return outcome;
+    }
+
+    let v = (guard.vocab_size as usize).min(logits.len());
+    let w_count = (v + 31) / 32;
+    let effective_log_only = log_only_override.unwrap_or(guard.mode == GuardMode::LogOnly);
+    let tel_active = telemetry.map(|t| t.is_enabled()).unwrap_or(false);
+    let need_unmask_backup = guard.on_dead_end == DeadEndMode::Unmask || guard.eos_token_id < 0;
+    let record_saved = !effective_log_only && (need_unmask_backup || tel_active);
+    let mut saved: Vec<(usize, f32)> = Vec::new();
+    let mut cached_top1: Option<i32> = None;
+
+    // 1. Base `block:` rules
+    let row_start = (q as usize) * (guard.num_words as usize);
+    let row_bits = &guard.ban_bits[row_start..row_start + w_count];
+    let base_log_only = effective_log_only || guard.block_action == RecoveryAction::LogOnly;
+    let base_need_top1 = base_log_only || guard.block_action == RecoveryAction::ForceEos;
+
+    if base_log_only {
+        let top1_id = *cached_top1.get_or_insert_with(|| argmax_finite(&logits[..v]).0);
+        let base_top1_banned = if top1_id >= 0 && (top1_id as usize) < v {
+            let uid = top1_id as usize;
+            ((row_bits[uid >> 5] >> (uid & 31)) & 1) != 0
+        } else {
+            false
+        };
+        if base_top1_banned {
+            outcome.log_only_triggered = true;
+            if let Some(t) = telemetry {
+                t.record(LgEventKind::LogOnlyBlocked, stream_idx, top1_id, q);
+            }
+        }
+    } else {
+        match guard.block_action {
+            RecoveryAction::LogOnly => {}
+            RecoveryAction::ForceEos => {
+                let top1_id = if base_need_top1 {
+                    *cached_top1.get_or_insert_with(|| argmax_finite(&logits[..v]).0)
+                } else {
+                    -1
+                };
+                let base_top1_banned = if top1_id >= 0 && (top1_id as usize) < v {
+                    let uid = top1_id as usize;
+                    ((row_bits[uid >> 5] >> (uid & 31)) & 1) != 0
+                } else {
+                    false
+                };
+                if base_top1_banned {
+                    if let Some(t) = telemetry {
+                        t.record(LgEventKind::Top1Blocked, stream_idx, top1_id, q);
+                    }
+                    if force_eos_logits(&mut logits[..v], guard.eos_token_id) {
+                        outcome.forced_eos = true;
+                        return outcome;
+                    }
+                }
+            }
+            RecoveryAction::Mask => {
+                for (w, &raw_word) in row_bits.iter().enumerate() {
+                    let mut word = raw_word;
+                    if word == 0 {
+                        continue;
+                    }
+                    let base = w << 5;
+                    while word != 0 {
+                        let bit = word.trailing_zeros() as usize;
+                        let tid = base + bit;
+                        if tid < v {
+                            let old_val = logits[tid];
+                            if record_saved && old_val > f32::NEG_INFINITY {
+                                saved.push((tid, old_val));
+                            }
+                            logits[tid] = f32::NEG_INFINITY;
+                            outcome.masked_count += 1;
+                        }
+                        word &= word - 1;
+                    }
+                }
+                if guard.soft_penalty > 0.0 {
+                    if let Some(row_pen) = guard.prefix_penalties.get(q as usize) {
+                        for &(tid, ratio) in row_pen {
+                            let idx = tid as usize;
+                            if idx < v && logits[idx] > f32::NEG_INFINITY {
+                                logits[idx] -= guard.soft_penalty * ratio;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. `require_prior` choreography rules
+    if let Some(cst) = choreo {
+        let n = guard.choreo_rules.len().min(32);
+        for r in 0..n {
+            if ((cst.latches >> r) & 1) != 0 {
+                continue;
+            }
+            let rule = &guard.choreo_rules[r];
+            let qb = cst.block_states[r];
+            if qb < 0 || qb >= rule.block_num_states {
+                continue;
+            }
+            let r_start = (qb as usize) * (guard.num_words as usize);
+            let r_bits = &rule.block_ban_bits[r_start..r_start + w_count];
+            let r_log_only = effective_log_only || rule.action == RecoveryAction::LogOnly;
+            if r_log_only {
+                let top1_id = *cached_top1.get_or_insert_with(|| argmax_finite(&logits[..v]).0);
+                let r_top1_banned = if top1_id >= 0 && (top1_id as usize) < v {
+                    let uid = top1_id as usize;
+                    ((r_bits[uid >> 5] >> (uid & 31)) & 1) != 0
+                } else {
+                    false
+                };
+                if r_top1_banned {
+                    outcome.log_only_triggered = true;
+                    if let Some(t) = telemetry {
+                        t.record(LgEventKind::LogOnlyBlocked, stream_idx, top1_id, r as i32);
+                    }
+                }
+                continue;
+            }
+
+            match rule.action {
+                RecoveryAction::LogOnly => {}
+                RecoveryAction::ForceEos => {
+                    let top1_id = *cached_top1.get_or_insert_with(|| argmax_finite(&logits[..v]).0);
+                    let r_top1_banned = if top1_id >= 0 && (top1_id as usize) < v {
+                        let uid = top1_id as usize;
+                        ((r_bits[uid >> 5] >> (uid & 31)) & 1) != 0
+                    } else {
+                        false
+                    };
+                    if r_top1_banned {
+                        if let Some(t) = telemetry {
+                            t.record(LgEventKind::Top1Blocked, stream_idx, top1_id, r as i32);
+                        }
+                        if force_eos_logits(&mut logits[..v], guard.eos_token_id) {
+                            outcome.forced_eos = true;
+                            return outcome;
+                        }
+                    }
+                }
+                RecoveryAction::Mask => {
+                    for (w, &raw_word) in r_bits.iter().enumerate() {
+                        let mut word = raw_word;
+                        if word == 0 {
+                            continue;
+                        }
+                        let base = w << 5;
+                        while word != 0 {
+                            let bit = word.trailing_zeros() as usize;
+                            let tid = base + bit;
+                            if tid < v {
+                                let old_val = logits[tid];
+                                if old_val > f32::NEG_INFINITY {
+                                    if record_saved {
+                                        saved.push((tid, old_val));
+                                    }
+                                    logits[tid] = f32::NEG_INFINITY;
+                                    outcome.masked_count += 1;
+                                }
+                            }
+                            word &= word - 1;
+                        }
+                    }
+                    if guard.soft_penalty > 0.0 {
+                        if let Some(row_pen) = rule.block_prefix_penalties.get(qb as usize) {
+                            for &(tid, ratio) in row_pen {
+                                let idx = tid as usize;
+                                if idx < v && logits[idx] > f32::NEG_INFINITY {
+                                    logits[idx] -= guard.soft_penalty * ratio;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. `conditionals` rules
+    if let Some(cond_st) = conditionals {
+        let before_triggers = cond_st.trigger_count;
+        let cres = apply_conditionals_dense_f32(
+            &guard.conditional_rules,
+            guard.num_words as usize,
+            v,
+            guard.eos_token_id,
+            guard.soft_penalty,
+            effective_log_only,
+            cond_st,
+            telemetry,
+            stream_idx,
+            logits,
+            record_saved,
+            &mut saved,
+            &mut cached_top1,
+        );
+        outcome.masked_count += cres.masked;
+        if effective_log_only && cond_st.trigger_count > before_triggers {
+            outcome.log_only_triggered = true;
+        }
+        if cres.forced_eos {
+            outcome.forced_eos = true;
+            return outcome;
+        }
+    }
+
+    if effective_log_only {
+        return outcome;
+    }
+
+    // Top-1 intervention check for masked base/choreo tokens
+    if tel_active && !saved.is_empty() {
+        if let Some(t) = telemetry {
+            let mut best_tid = -1i32;
+            let mut best_val = f32::NEG_INFINITY;
+            for &(tid, val) in &saved {
+                if val > best_val {
+                    best_val = val;
+                    best_tid = tid as i32;
+                }
+            }
+            if best_tid >= 0 && !logits[..v].iter().any(|&val| val > best_val) {
+                t.record(LgEventKind::Top1Blocked, stream_idx, best_tid, q);
+            }
+        }
+    }
+
+    // Dead-end safety net
+    if guard.eos_token_id >= 0 {
+        let eos = guard.eos_token_id as usize;
+        if eos < v && logits[eos] > f32::NEG_INFINITY {
+            return outcome;
+        }
+    }
+    let has_finite = logits[..v].iter().any(|&val| val > f32::NEG_INFINITY);
+    if !has_finite {
+        if guard.on_dead_end == DeadEndMode::Eos && guard.eos_token_id >= 0 {
+            let eos = guard.eos_token_id as usize;
+            if eos < v {
+                logits[eos] = 0.0;
+                stream.dead_end_count += 1;
+                if let Some(t) = telemetry {
+                    t.record(LgEventKind::DeadEnd, stream_idx, guard.eos_token_id, q);
+                }
+            }
+        } else if need_unmask_backup && !saved.is_empty() {
+            for (tid, old_val) in saved {
+                logits[tid] = old_val;
+            }
+            stream.dead_end_count += 1;
+            if let Some(t) = telemetry {
+                t.record(LgEventKind::DeadEnd, stream_idx, -1, q);
+            }
+        }
+    }
+
+    outcome
 }
 
 /// Mask a batch of dense `f32` rows (`[num_rows, row_stride]`) using per-row states.

@@ -168,6 +168,39 @@ pub fn shannon_entropy_nats(logits: &[f32]) -> f32 {
 }
 
 /// Evaluate rolling entropy on `logits`; if threshold exceeded after `min_output_tokens`,
+/// force EOS (`logits[:] = -inf; logits[eos_id] = 0.0`) unless `shadow_mode` is true, and return `true`.
+pub fn apply_entropy_breaker_mode_f32(
+    cfg: &EntropyConfig,
+    state: &mut EntropyState,
+    eos_token_id: i32,
+    shadow_mode: bool,
+    force_eos_on_trip: bool,
+    logits: &mut [f32],
+) -> bool {
+    if !cfg.enabled || logits.is_empty() {
+        return false;
+    }
+    let h_nats = shannon_entropy_nats(logits);
+    let mean_nats = state.push(h_nats, cfg.window_tokens);
+
+    if state.total_seen >= cfg.min_output_tokens
+        && state.count >= cfg.window_tokens
+        && mean_nats > cfg.max_entropy_nats
+    {
+        state.tripped = true;
+        state.trip_count += 1;
+        if !shadow_mode && force_eos_on_trip {
+            if eos_token_id >= 0 && (eos_token_id as usize) < logits.len() {
+                logits.fill(f32::NEG_INFINITY);
+                logits[eos_token_id as usize] = 0.0;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Evaluate rolling entropy on `logits`; if threshold exceeded after `min_output_tokens`,
 /// force EOS (`logits[:] = -inf; logits[eos_id] = 0.0`) and return `true`.
 pub fn apply_entropy_breaker_f32(
     cfg: &EntropyConfig,

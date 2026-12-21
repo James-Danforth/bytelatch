@@ -12,9 +12,11 @@
 use crate::compiler::{compile_ban_bits, compile_prefix_penalties, compute_state_depths};
 use crate::dfa::{compile_dfa, normalize_policy};
 use crate::policy::BlockRules;
+use crate::recovery::RecoveryAction;
 
 pub const MAX_CHOREO_RULES: usize = 32;
 pub const CHOREO_MAGIC: u32 = 0x3152_4843; // "CHR1" little-endian
+pub const CHOREO_MAGIC_V2: u32 = 0x3252_4843; // "CHR2" little-endian (includes recovery action/msg)
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +36,7 @@ pub struct RequirePriorRule {
     pub prior: BlockRules,
     pub block: BlockRules,
     pub scope: ChoreoScope,
+    pub action: RecoveryAction,
 }
 
 /// Compiled per-rule prerequisite detector + conditional ban-bitmask table.
@@ -41,6 +44,7 @@ pub struct RequirePriorRule {
 pub struct CompiledChoreoRule {
     pub id: String,
     pub scope: ChoreoScope,
+    pub action: RecoveryAction,
     pub prior_num_states: i32,
     pub prior_start_text: i32,
     pub prior_delta: Vec<i32>,  // [prior_num_states * 256]
@@ -198,6 +202,7 @@ pub fn compile_choreo_rules(
         compiled.push(CompiledChoreoRule {
             id: rule.id.clone(),
             scope: rule.scope,
+            action: rule.action,
             prior_num_states: prior_dfa.num_states as i32,
             prior_start_text: prior_dfa.start_text as i32,
             prior_delta: prior_dfa.delta,
@@ -375,9 +380,17 @@ pub fn is_choreo_banned(
 }
 
 /// Serialize compiled choreography rules into a little-endian byte stream (for `.lgb`).
+/// Emits `CHR1` when all rules use default `Mask` recovery (100% v0.3-v0.5 compatible),
+/// or `CHR2` when any rule specifies a non-default recovery action/message.
 pub fn serialize_choreo_section(rules: &[CompiledChoreoRule]) -> Vec<u8> {
+    let has_recovery = rules.iter().any(|r| r.action != RecoveryAction::Mask);
     let mut out = Vec::new();
-    out.extend_from_slice(&CHOREO_MAGIC.to_le_bytes());
+    let magic = if has_recovery {
+        CHOREO_MAGIC_V2
+    } else {
+        CHOREO_MAGIC
+    };
+    out.extend_from_slice(&magic.to_le_bytes());
     out.extend_from_slice(&(rules.len() as u32).to_le_bytes());
     for rule in rules {
         out.extend_from_slice(&(rule.scope as u32).to_le_bytes());
@@ -391,6 +404,10 @@ pub fn serialize_choreo_section(rules: &[CompiledChoreoRule]) -> Vec<u8> {
         out.extend_from_slice(id_bytes);
         while (out.len() & 3) != 0 {
             out.push(0);
+        }
+
+        if has_recovery {
+            out.extend_from_slice(&(rule.action as u32).to_le_bytes());
         }
 
         for &v in &rule.prior_delta {
@@ -417,12 +434,13 @@ pub fn serialize_choreo_section(rules: &[CompiledChoreoRule]) -> Vec<u8> {
 }
 
 /// Deserialize compiled choreography rules from a `.lgb` buffer slice.
-pub fn deserialize_choreo_section(
+/// Returns `(rules, bytes_consumed)`.
+pub fn deserialize_choreo_section_with_len(
     data: &[u8],
     num_words: usize,
     eos_token_id: i32,
     verify_tables: bool,
-) -> Result<Vec<CompiledChoreoRule>, ()> {
+) -> Result<(Vec<CompiledChoreoRule>, usize), ()> {
     let mut cur = 0usize;
     let read_u32 = |c: &mut usize| -> Result<u32, ()> {
         if *c + 4 > data.len() {
@@ -436,9 +454,14 @@ pub fn deserialize_choreo_section(
         Ok(read_u32(c)? as i32)
     };
 
-    if read_u32(&mut cur)? != CHOREO_MAGIC {
+    let magic = read_u32(&mut cur)?;
+    let has_recovery = if magic == CHOREO_MAGIC {
+        false
+    } else if magic == CHOREO_MAGIC_V2 {
+        true
+    } else {
         return Err(());
-    }
+    };
     let num_rules = read_u32(&mut cur)? as usize;
     if num_rules == 0 || num_rules > MAX_CHOREO_RULES {
         return Err(());
@@ -476,6 +499,13 @@ pub fn deserialize_choreo_section(
         let id = String::from_utf8(data[cur..cur + id_len].to_vec()).map_err(|_| ())?;
         cur += id_len;
         cur = (cur + 3) & !3;
+
+        let action = if has_recovery {
+            let act_raw = read_u32(&mut cur)?;
+            RecoveryAction::from_u32(act_raw).ok_or(())?
+        } else {
+            RecoveryAction::Mask
+        };
 
         let sp = prior_num_states as usize;
         let sb = block_num_states as usize;
@@ -547,6 +577,7 @@ pub fn deserialize_choreo_section(
         rules.push(CompiledChoreoRule {
             id,
             scope,
+            action,
             prior_num_states,
             prior_start_text,
             prior_delta,
@@ -560,5 +591,16 @@ pub fn deserialize_choreo_section(
         });
     }
 
-    Ok(rules)
+    Ok((rules, cur))
+}
+
+/// Deserialize compiled choreography rules from a `.lgb` buffer slice.
+pub fn deserialize_choreo_section(
+    data: &[u8],
+    num_words: usize,
+    eos_token_id: i32,
+    verify_tables: bool,
+) -> Result<Vec<CompiledChoreoRule>, ()> {
+    deserialize_choreo_section_with_len(data, num_words, eos_token_id, verify_tables)
+        .map(|(rules, _)| rules)
 }

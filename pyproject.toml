@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "bytelatch"
-version = "0.5.1"
+version = "0.6.0"
 description = "Deterministic byte-level logit circuit breaker & stateful tool-gating latch engine for LLMs (Rust core, vLLM, llama.cpp, SGLang, Transformers)"
 readme = "README.md"
 requires-python = ">=3.11"
