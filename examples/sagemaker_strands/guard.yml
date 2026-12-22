@@ -1,0 +1,37 @@
+# ByteLatch v0.6 policy for SageMaker vLLM + Strands Agents
+version: "0.6"
+mode: enforce
+soft_penalty: 6.0
+
+block:
+  packs: ["secrets"]
+  word_boundary: both
+  action: mask
+
+conditionals:
+  - id: safe_shell_calls
+    when_inside:
+      enter: ["<tool_call>", "\"name\": \"run_shell\""]
+      exit: ["</tool_call>", "}"]
+    packs: ["shell_destructive"]
+    action: force_eos
+
+require_prior:
+  - id: auth_before_transfer
+    block: "transfer_funds"
+    scope: external            # unspoofable: only unlocked via extra_body after tool verification
+    action: mask
+
+entropy:
+  enabled: true
+  max_token_entropy: 4.0
+  unit: bits
+  window_tokens: 6
+  min_output_tokens: 8
+  action: force_eos
+
+telemetry:
+  log_level: info
+  otel:
+    enabled: true
+    service_name: "bank-agent-bytelatch"

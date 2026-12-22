@@ -1359,13 +1359,55 @@ pub unsafe extern "C" fn lg_rust_explain_yaml_json(
         ));
     }
 
+    let mut cond_items = Vec::new();
+    for crule in &policy.conditionals {
+        let enter_dfa = compile_dfa(&normalize_policy(&crule.enter), policy.limits.max_dfa_states, false);
+        let exit_dfa = compile_dfa(&normalize_policy(&crule.exit), policy.limits.max_dfa_states, false);
+        let block_dfa = compile_dfa(&normalize_policy(&crule.block), policy.limits.max_dfa_states, false);
+        let (mut active, mut block_hit) = (false, false);
+        if let (Ok(ed), Ok(xd), Ok(bd)) = (enter_dfa, exit_dfa, block_dfa) {
+            let mut qe = ed.start_text;
+            let mut qx = xd.start_text;
+            let mut qb = bd.start_text;
+            for &byte in bytes {
+                let b = byte as usize;
+                if !active {
+                    qe = ed.delta[qe * 256 + b] as usize;
+                    if ed.accept[qe] != 0 {
+                        active = true;
+                        qx = xd.start_text;
+                        qb = bd.start_text;
+                    }
+                } else {
+                    qx = xd.delta[qx * 256 + b] as usize;
+                    qb = bd.delta[qb * 256 + b] as usize;
+                    if bd.accept[qb] != 0 {
+                        block_hit = true;
+                    }
+                    if xd.accept[qx] != 0 {
+                        active = false;
+                        qe = ed.start_text;
+                        qb = bd.start_text;
+                    }
+                }
+            }
+        }
+        cond_items.push(format!(
+            "{{\"id\":{},\"active_at_end\":{},\"block_matched\":{}}}",
+            json_escape_str(&crule.id),
+            active,
+            block_hit
+        ));
+    }
+
     let offsets_str: Vec<String> = end_offsets.iter().map(|o| o.to_string()).collect();
     let json = format!(
-        "{{\"matched\":{},\"match_end_offsets\":[{}],\"matched_patterns\":[{}],\"require_prior\":[{}]}}",
+        "{{\"matched\":{},\"match_end_offsets\":[{}],\"matched_patterns\":[{}],\"require_prior\":[{}],\"conditionals\":[{}]}}",
         matched,
         offsets_str.join(","),
         matched_patterns.join(","),
         choreo_items.join(","),
+        cond_items.join(","),
     );
     write_byte_buf(out_buf, json.into_bytes());
     LgStatus::Ok as i32

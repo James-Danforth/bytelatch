@@ -277,3 +277,29 @@ conditionals:
     assert cli_main(["packs"]) == 0
     assert cli_main(["packs", "secrets"]) == 0
     assert cli_main(["packs", "unknown_pack"]) == 2
+
+
+def test_explain_conditionals_diagnostics() -> None:
+    from bytelatch._rust import explain_policy_yaml
+
+    yml = """
+version: "0.6"
+conditionals:
+  - id: safe_shell
+    when_inside:
+      enter: "<tool_call>"
+      exit: "</tool_call>"
+    block: ["rm -rf"]
+"""
+    d_prose = explain_policy_yaml(yml, "Never run rm -rf /")
+    assert d_prose["conditionals"] == [
+        {"id": "safe_shell", "active_at_end": False, "block_matched": False}
+    ]
+    d_inside = explain_policy_yaml(yml, "<tool_call>rm -rf /</tool_call>")
+    assert d_inside["conditionals"] == [
+        {"id": "safe_shell", "active_at_end": False, "block_matched": True}
+    ]
+    d_open = explain_policy_yaml(yml, "<tool_call>ls -la")
+    assert d_open["conditionals"] == [
+        {"id": "safe_shell", "active_at_end": True, "block_matched": False}
+    ]

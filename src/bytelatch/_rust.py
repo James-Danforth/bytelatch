@@ -604,9 +604,30 @@ class DeviceChoreoRule:
     block_start_text: int
     block_delta: torch.Tensor
     block_ban_bits: torch.Tensor
+    action: int = 0  # 0=mask, 1=force_eos, 2=log_only
     block_prefix_pen_offsets: torch.Tensor | None = None
     block_prefix_pen_tids: torch.Tensor | None = None
     block_prefix_pen_ratios: torch.Tensor | None = None
+
+
+@dataclass
+class DeviceConditionalRule:
+    """GPU-resident view of a single v0.6 context-gated `conditionals` rule."""
+
+    id: str
+    action: int  # 0=mask, 1=force_eos, 2=log_only
+    enter_num_states: int
+    enter_start_text: int
+    enter_delta: torch.Tensor
+    enter_accept: torch.Tensor
+    exit_num_states: int
+    exit_start_text: int
+    exit_delta: torch.Tensor
+    exit_accept: torch.Tensor
+    block_num_states: int
+    block_start_text: int
+    block_delta: torch.Tensor
+    block_ban_bits: torch.Tensor
 
 
 @dataclass
@@ -625,6 +646,9 @@ class DeviceGuard:
     tok_bytes: torch.Tensor
     ban_bits: torch.Tensor
     dead_end_count: torch.Tensor
+    log_only: bool = False
+    block_action: int = 0  # 0=mask, 1=force_eos, 2=log_only
+    entropy_action: int = 1  # 1=force_eos, 2=log_only
     entropy_enabled: bool = False
     max_entropy_nats: float = float("inf")
     entropy_window: int = 8
@@ -634,6 +658,7 @@ class DeviceGuard:
     prefix_pen_tids: torch.Tensor | None = None
     prefix_pen_ratios: torch.Tensor | None = None
     choreo_rules: tuple[DeviceChoreoRule, ...] = ()
+    conditional_rules: tuple[DeviceConditionalRule, ...] = ()
 
 
 class RustGuard:
@@ -1167,18 +1192,23 @@ class RustGuard:
         )
 
         dev = torch.device(device)
+        section_cur = (off_ban_bits + s * w * 4 + 63) & ~63
         choreo_list: list[DeviceChoreoRule] = []
-        if (flags & 0x8) != 0:
-            off_choreo = (off_ban_bits + s * w * 4 + 63) & ~63
-            cur = off_choreo
+        if (flags & 0x8) != 0 and section_cur < total_file_bytes:
+            cur = section_cur
             magic, num_rules = struct.unpack_from("<II", mv, cur)
-            if magic == 0x31524843 and 0 < num_rules <= 32 and cur < total_file_bytes:
+            if magic in (0x31524843, 0x32524843) and 0 < num_rules <= 32 and cur < total_file_bytes:
+                has_choreo_rec = magic == 0x32524843
                 cur += 8
                 for r_idx in range(num_rules):
                     scope, sp, p_start, sb, b_start, id_len = struct.unpack_from("<IiiiiI", mv, cur)
                     cur += 24
                     rule_id = bytes(mv[cur : cur + id_len]).decode("utf-8", errors="replace")
                     cur = (cur + id_len + 3) & ~3
+                    c_action = 0
+                    if has_choreo_rec:
+                        (c_action,) = struct.unpack_from("<I", mv, cur)
+                        cur += 4
 
                     p_delta_np = (
                         np.frombuffer(mv, dtype="<i4", count=sp * 256, offset=cur)
@@ -1220,11 +1250,88 @@ class RustGuard:
                             block_start_text=int(b_start),
                             block_delta=torch.from_numpy(b_delta_np).to(dev),
                             block_ban_bits=torch.from_numpy(b_ban_np).to(dev),
+                            action=int(c_action),
                             block_prefix_pen_offsets=b_pen_off,
                             block_prefix_pen_tids=b_pen_tids,
                             block_prefix_pen_ratios=b_pen_ratios,
                         )
                     )
+                section_cur = (cur + 63) & ~63
+
+        cond_list: list[DeviceConditionalRule] = []
+        if (flags & 0x40) != 0 and section_cur + 8 <= total_file_bytes:
+            cur = section_cur
+            c_magic, c_num = struct.unpack_from("<II", mv, cur)
+            if c_magic == 0x31444E43 and 0 < c_num <= 32:
+                cur += 8
+                for _ in range(c_num):
+                    action, se, e_st, sx, x_st, sb, b_st, id_len = struct.unpack_from(
+                        "<IiiiiiiI", mv, cur
+                    )
+                    cur += 32
+                    rule_id = bytes(mv[cur : cur + id_len]).decode("utf-8", errors="replace")
+                    cur = (cur + id_len + 3) & ~3
+
+                    e_delta_np = (
+                        np.frombuffer(mv, dtype="<i4", count=se * 256, offset=cur)
+                        .reshape(se, 256)
+                        .copy()
+                    )
+                    cur += se * 256 * 4
+                    e_acc_np = np.frombuffer(mv, dtype=np.uint8, count=se, offset=cur).copy()
+                    cur = (cur + se + 3) & ~3
+
+                    x_delta_np = (
+                        np.frombuffer(mv, dtype="<i4", count=sx * 256, offset=cur)
+                        .reshape(sx, 256)
+                        .copy()
+                    )
+                    cur += sx * 256 * 4
+                    x_acc_np = np.frombuffer(mv, dtype=np.uint8, count=sx, offset=cur).copy()
+                    cur = (cur + sx + 3) & ~3
+
+                    b_delta_np = (
+                        np.frombuffer(mv, dtype="<i4", count=sb * 256, offset=cur)
+                        .reshape(sb, 256)
+                        .copy()
+                    )
+                    cur += sb * 256 * 4
+                    cur = (cur + sb + 3) & ~3  # skip block_accept
+
+                    b_ban_np = (
+                        np.frombuffer(mv, dtype="<i4", count=sb * w, offset=cur)
+                        .reshape(sb, w)
+                        .copy()
+                    )
+                    cur += sb * w * 4
+
+                    cond_list.append(
+                        DeviceConditionalRule(
+                            id=rule_id,
+                            action=int(action),
+                            enter_num_states=int(se),
+                            enter_start_text=int(e_st),
+                            enter_delta=torch.from_numpy(e_delta_np).to(dev),
+                            enter_accept=torch.from_numpy(e_acc_np).to(dev),
+                            exit_num_states=int(sx),
+                            exit_start_text=int(x_st),
+                            exit_delta=torch.from_numpy(x_delta_np).to(dev),
+                            exit_accept=torch.from_numpy(x_acc_np).to(dev),
+                            block_num_states=int(sb),
+                            block_start_text=int(b_st),
+                            block_delta=torch.from_numpy(b_delta_np).to(dev),
+                            block_ban_bits=torch.from_numpy(b_ban_np).to(dev),
+                        )
+                    )
+                section_cur = (cur + 63) & ~63
+
+        block_action = 0
+        entropy_action = 1
+        if (flags & 0x80) != 0 and section_cur + 12 <= total_file_bytes:
+            r_magic, b_act, e_act = struct.unpack_from("<III", mv, section_cur)
+            if r_magic == 0x31434552:
+                block_action = int(b_act)
+                entropy_action = int(e_act)
 
         pen_off, pen_tids, pen_ratios = self._export_prefix_penalty_csr(-1, s, dev)
 
@@ -1241,6 +1348,9 @@ class RustGuard:
             tok_bytes=torch.from_numpy(tb_np).to(dev),
             ban_bits=torch.from_numpy(ban_np).to(dev),
             dead_end_count=torch.zeros((1,), dtype=torch.int64, device=dev),
+            log_only=(flags & 0x20) != 0,
+            block_action=block_action,
+            entropy_action=entropy_action,
             entropy_enabled=self.entropy_enabled,
             max_entropy_nats=self.max_entropy_nats,
             entropy_window=self.entropy_window,
@@ -1250,4 +1360,5 @@ class RustGuard:
             prefix_pen_tids=pen_tids,
             prefix_pen_ratios=pen_ratios,
             choreo_rules=tuple(choreo_list),
+            conditional_rules=tuple(cond_list),
         )

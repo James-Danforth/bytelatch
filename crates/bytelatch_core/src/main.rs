@@ -226,6 +226,45 @@ fn main() {
                 choreo_results.push((rule.id.as_str(), scope_str, prior_m, block_m));
             }
 
+            let mut cond_results: Vec<(&str, bool, bool)> = Vec::new();
+            for crule in &policy.conditionals {
+                let enter_dfa =
+                    compile_dfa(&normalize_policy(&crule.enter), policy.limits.max_dfa_states, false);
+                let exit_dfa =
+                    compile_dfa(&normalize_policy(&crule.exit), policy.limits.max_dfa_states, false);
+                let block_dfa =
+                    compile_dfa(&normalize_policy(&crule.block), policy.limits.max_dfa_states, false);
+                let (mut active, mut block_hit) = (false, false);
+                if let (Ok(ed), Ok(xd), Ok(bd)) = (enter_dfa, exit_dfa, block_dfa) {
+                    let mut qe = ed.start_text;
+                    let mut qx = xd.start_text;
+                    let mut qb = bd.start_text;
+                    for &byte in bytes {
+                        let b = byte as usize;
+                        if !active {
+                            qe = ed.delta[qe * 256 + b] as usize;
+                            if ed.accept[qe] != 0 {
+                                active = true;
+                                qx = xd.start_text;
+                                qb = bd.start_text;
+                            }
+                        } else {
+                            qx = xd.delta[qx * 256 + b] as usize;
+                            qb = bd.delta[qb * 256 + b] as usize;
+                            if bd.accept[qb] != 0 {
+                                block_hit = true;
+                            }
+                            if xd.accept[qx] != 0 {
+                                active = false;
+                                qe = ed.start_text;
+                                qb = bd.start_text;
+                            }
+                        }
+                    }
+                }
+                cond_results.push((crule.id.as_str(), active, block_hit));
+            }
+
             if as_json {
                 let offs: Vec<String> = hits.iter().map(|o| o.to_string()).collect();
                 let mp: Vec<String> = matched_pats
@@ -244,11 +283,21 @@ fn main() {
                         )
                     })
                     .collect();
+                let cnd: Vec<String> = cond_results
+                    .iter()
+                    .map(|(id, act, bm)| {
+                        format!(
+                            "{{\"id\":{},\"active_at_end\":{act},\"block_matched\":{bm}}}",
+                            json_escape(id)
+                        )
+                    })
+                    .collect();
                 println!(
-                    "{{\"matched\":{matched},\"match_end_offsets\":[{}],\"matched_patterns\":[{}],\"require_prior\":[{}]}}",
+                    "{{\"matched\":{matched},\"match_end_offsets\":[{}],\"matched_patterns\":[{}],\"require_prior\":[{}],\"conditionals\":[{}]}}",
                     offs.join(","),
                     mp.join(","),
-                    cr.join(",")
+                    cr.join(","),
+                    cnd.join(",")
                 );
             } else {
                 println!("matched={matched} text={text:?}");
@@ -262,6 +311,11 @@ fn main() {
                 for (id, sc, pm, bm) in &choreo_results {
                     println!(
                         "  require_prior[{id}] (scope={sc}): prior_matched={pm} block_matched={bm}"
+                    );
+                }
+                for (id, act, bm) in &cond_results {
+                    println!(
+                        "  conditional[{id}]: active_at_end={act} block_matched={bm}"
                     );
                 }
             }

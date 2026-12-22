@@ -148,6 +148,28 @@ class ByteLatchProcessor(LogitsProcessor):
                 self.slot_prior_states[idx].fill_(rule.prior_start_text)
                 self.slot_block_states[idx].fill_(rule.block_start_text)
 
+        # v0.6 context-gated conditionals per-slot GPU state
+        num_cond = len(self.guard.conditional_rules)
+        self.slot_cond_active: torch.Tensor | None = None
+        self.slot_cond_enter_states: torch.Tensor | None = None
+        self.slot_cond_exit_states: torch.Tensor | None = None
+        self.slot_cond_block_states: torch.Tensor | None = None
+        if num_cond > 0:
+            self.slot_cond_active = torch.zeros(m, dtype=torch.int32, device=device)
+            self.slot_cond_enter_states = torch.zeros(
+                (num_cond, m), dtype=torch.int32, device=device
+            )
+            self.slot_cond_exit_states = torch.zeros(
+                (num_cond, m), dtype=torch.int32, device=device
+            )
+            self.slot_cond_block_states = torch.zeros(
+                (num_cond, m), dtype=torch.int32, device=device
+            )
+            for idx, crule in enumerate(self.guard.conditional_rules):
+                self.slot_cond_enter_states[idx].fill_(crule.enter_start_text)
+                self.slot_cond_exit_states[idx].fill_(crule.exit_start_text)
+                self.slot_cond_block_states[idx].fill_(crule.block_start_text)
+
         # v0.2 rolling Shannon entropy per-slot GPU ring buffers
         self.entropy_ring: torch.Tensor | None = None
         self.entropy_head: torch.Tensor | None = None
@@ -378,6 +400,23 @@ class ByteLatchProcessor(LogitsProcessor):
                     self.slot_prior_states[r_idx].index_fill_(0, idx_gpu, rule.prior_start_text)
                     self.slot_block_states[r_idx].index_fill_(0, idx_gpu, rule.block_start_text)
             if (
+                self.slot_cond_active is not None
+                and self.slot_cond_enter_states is not None
+                and self.slot_cond_exit_states is not None
+                and self.slot_cond_block_states is not None
+            ):
+                self.slot_cond_active.index_fill_(0, idx_gpu, 0)
+                for c_idx, crule in enumerate(self.guard.conditional_rules):
+                    self.slot_cond_enter_states[c_idx].index_fill_(
+                        0, idx_gpu, crule.enter_start_text
+                    )
+                    self.slot_cond_exit_states[c_idx].index_fill_(
+                        0, idx_gpu, crule.exit_start_text
+                    )
+                    self.slot_cond_block_states[c_idx].index_fill_(
+                        0, idx_gpu, crule.block_start_text
+                    )
+            if (
                 self.entropy_head is not None
                 and self.entropy_count is not None
                 and self.entropy_total_seen is not None
@@ -420,7 +459,31 @@ class ByteLatchProcessor(LogitsProcessor):
                     unlock_count=self.choreo_unlock_count,
                 )
 
-        # 2. Advance v0.1 base DFA & apply base ban bitmask.
+        # 1b. Advance v0.6 conditional context rules BEFORE slot_cursor is updated.
+        if (
+            self.guard.conditional_rules
+            and self.slot_cond_active is not None
+            and self.slot_cond_enter_states is not None
+            and self.slot_cond_exit_states is not None
+            and self.slot_cond_block_states is not None
+        ):
+            for c_idx in range(len(self.guard.conditional_rules)):
+                triton_kernels.advance_conditional_rule(
+                    self.guard,
+                    c_idx,
+                    self.slot_cond_enter_states[c_idx],
+                    self.slot_cond_exit_states[c_idx],
+                    self.slot_cond_block_states[c_idx],
+                    self.slot_cond_active,
+                    self.slot_cursor,
+                    self.enabled_gpu,
+                    ctx.idx_mapping,
+                    self.req_states.all_token_ids.gpu,
+                    self.req_states.prompt_len.gpu,
+                    self.req_states.total_len.gpu,
+                )
+
+        # 2. Advance v0.1 base DFA & apply base ban bitmask (skipped in log_only mode).
         triton_kernels.advance_committed(
             self.guard,
             self.slot_state,
@@ -431,6 +494,8 @@ class ByteLatchProcessor(LogitsProcessor):
             self.req_states.prompt_len.gpu,
             self.req_states.total_len.gpu,
         )
+        if self.guard.log_only:
+            return logits
         row_states = triton_kernels.compute_row_states(
             self.guard,
             self.slot_state,
@@ -442,20 +507,31 @@ class ByteLatchProcessor(LogitsProcessor):
         )
         if self._row_states_buf is None or self._row_states_buf.shape[0] < row_states.shape[0]:
             self._row_states_buf = row_states
-        triton_kernels.apply_ban_mask(
-            logits, row_states, self.guard, ban_count=self.ban_intervention_count
-        )
-        if self.guard.soft_penalty > 0.0:
-            triton_kernels.apply_soft_penalty(
+        if self.guard.block_action == 1:  # force_eos
+            triton_kernels.apply_force_eos_if_top1_banned(
                 logits,
                 row_states,
-                self.guard.soft_penalty,
-                self.guard.prefix_pen_offsets,
-                self.guard.prefix_pen_tids,
-                self.guard.prefix_pen_ratios,
+                self.guard.ban_bits,
                 self.guard.vocab_size,
                 self.guard.num_states,
+                self.guard.eos_token_id,
+                gate_mode=0,
             )
+        if self.guard.block_action != 2:  # not log_only
+            triton_kernels.apply_ban_mask(
+                logits, row_states, self.guard, ban_count=self.ban_intervention_count
+            )
+            if self.guard.soft_penalty > 0.0:
+                triton_kernels.apply_soft_penalty(
+                    logits,
+                    row_states,
+                    self.guard.soft_penalty,
+                    self.guard.prefix_pen_offsets,
+                    self.guard.prefix_pen_tids,
+                    self.guard.prefix_pen_ratios,
+                    self.guard.vocab_size,
+                    self.guard.num_states,
+                )
 
         # 3. Apply v0.3 conditional require_prior masks for all currently-locked rules.
         if (
@@ -465,9 +541,23 @@ class ByteLatchProcessor(LogitsProcessor):
         ):
             row_latches = self.slot_latches.index_select(0, ctx.expanded_idx_mapping)
             for r_idx, rule in enumerate(self.guard.choreo_rules):
+                if rule.action == 2:  # log_only
+                    continue
                 row_b_states = self.slot_block_states[r_idx].index_select(
                     0, ctx.expanded_idx_mapping
                 )
+                if rule.action == 1:  # force_eos
+                    triton_kernels.apply_force_eos_if_top1_banned(
+                        logits,
+                        row_b_states,
+                        rule.block_ban_bits,
+                        self.guard.vocab_size,
+                        rule.block_num_states,
+                        self.guard.eos_token_id,
+                        gate_mask=row_latches,
+                        rule_idx=r_idx,
+                        gate_mode=1,
+                    )
                 triton_kernels.apply_choreo_rule_mask(
                     logits,
                     row_b_states,
@@ -491,7 +581,42 @@ class ByteLatchProcessor(LogitsProcessor):
                         rule_idx=r_idx,
                     )
 
-        # 4. Evaluate v0.2 rolling Shannon entropy circuit breaker on GPU.
+        # 4. Apply v0.6 context-gated conditional masks for active rules.
+        if (
+            self.guard.conditional_rules
+            and self.slot_cond_active is not None
+            and self.slot_cond_block_states is not None
+        ):
+            row_active = self.slot_cond_active.index_select(0, ctx.expanded_idx_mapping)
+            for c_idx, crule in enumerate(self.guard.conditional_rules):
+                if crule.action == 2:  # log_only
+                    continue
+                row_cb_states = self.slot_cond_block_states[c_idx].index_select(
+                    0, ctx.expanded_idx_mapping
+                )
+                if crule.action == 1:  # force_eos
+                    triton_kernels.apply_force_eos_if_top1_banned(
+                        logits,
+                        row_cb_states,
+                        crule.block_ban_bits,
+                        self.guard.vocab_size,
+                        crule.block_num_states,
+                        self.guard.eos_token_id,
+                        gate_mask=row_active,
+                        rule_idx=c_idx,
+                        gate_mode=2,
+                    )
+                triton_kernels.apply_conditional_rule_mask(
+                    logits,
+                    row_cb_states,
+                    row_active,
+                    c_idx,
+                    crule.block_ban_bits,
+                    self.guard.vocab_size,
+                    crule.block_num_states,
+                )
+
+        # 5. Evaluate v0.2 rolling Shannon entropy circuit breaker on GPU.
         if (
             self.guard.entropy_enabled
             and self.entropy_ring is not None
