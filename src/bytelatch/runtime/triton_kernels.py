@@ -819,10 +819,10 @@ if HAS_TRITON:
     ):
         """Force EOS on GPU when a row's greedy top-1 token is banned (v0.6 `action: force_eos`)."""
         row = tl.program_id(0).to(tl.int64)
-        if GATE_MODE == 1:
+        if GATE_MODE == 1:  # noqa: SIM102
             if (tl.load(gate_mask_ptr + row) & rule_bit_mask) != 0:
                 return
-        if GATE_MODE == 2:
+        if GATE_MODE == 2:  # noqa: SIM102
             if (tl.load(gate_mask_ptr + row) & rule_bit_mask) == 0:
                 return
         q = tl.load(row_states_ptr + row)
