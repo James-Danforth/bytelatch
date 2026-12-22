@@ -352,6 +352,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"  require_prior[{rp['id']}] (scope={rp['scope']}): "
                     f"prior_matched={rp['prior_matched']} block_matched={rp['block_matched']}"
                 )
+            for cond in diag.get("conditionals", ()):
+                print(
+                    f"  conditional[{cond['id']}]: "
+                    f"active_at_end={cond['active_at_end']} block_matched={cond['block_matched']}"
+                )
             if "tokens" in diag:
                 tok_disp = " | ".join(f"{t['id']}:{t['text']!r}" for t in diag["tokens"])
                 print(f"  tokens: {tok_disp}")

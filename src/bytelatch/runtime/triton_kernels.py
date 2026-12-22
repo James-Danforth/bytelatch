@@ -278,6 +278,7 @@ if HAS_TRITON:
         max_entropy_nats,
         window_tokens,
         min_output_tokens,
+        LOG_ONLY: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
     ):
         """Single-pass online log-sum-exp Shannon entropy (nats) + rolling EOS breaker."""
@@ -345,10 +346,11 @@ if HAS_TRITON:
                     win_sum += tl.load(ring_ptr + slot * ring_stride + i)
             mean_nats = win_sum / window_tokens.to(tl.float32)
             if mean_nats > max_entropy_nats and eos_token_id >= 0 and eos_token_id < vocab_size:
-                for start in range(0, vocab_size, BLOCK_SIZE):
-                    offs = start + tl.arange(0, BLOCK_SIZE)
-                    tl.store(row_base + offs, -float("inf"), mask=offs < vocab_size)
-                tl.store(row_base + eos_token_id, 0.0)
+                if not LOG_ONLY:
+                    for start in range(0, vocab_size, BLOCK_SIZE):
+                        offs = start + tl.arange(0, BLOCK_SIZE)
+                        tl.store(row_base + offs, -float("inf"), mask=offs < vocab_size)
+                    tl.store(row_base + eos_token_id, 0.0)
                 tl.atomic_add(trip_count_ptr, 1)
 
 
@@ -676,6 +678,180 @@ if HAS_TRITON:
         tl.store(slot_prior_state_ptr + slot, qp)
         tl.store(slot_block_state_ptr + slot, qb)
 
+    @triton.jit
+    def _advance_conditional_rule_kernel(
+        slot_enter_state_ptr,
+        slot_exit_state_ptr,
+        slot_block_state_ptr,
+        slot_active_mask_ptr,
+        slot_cursor_ptr,
+        enabled_ptr,
+        idx_mapping_ptr,
+        all_token_ids_ptr,
+        all_token_ids_stride,
+        prompt_len_ptr,
+        total_len_ptr,
+        tok_offsets_ptr,
+        tok_bytes_ptr,
+        enter_delta_ptr,
+        enter_accept_ptr,
+        enter_start_text,
+        exit_delta_ptr,
+        exit_accept_ptr,
+        exit_start_text,
+        block_delta_ptr,
+        block_start_text,
+        rule_bit_mask,
+        vocab_size,
+        max_num_reqs,
+    ):
+        """Zero-sync GPU advance for a single v0.6 context-gated `conditionals` rule."""
+        req_batch_idx = tl.program_id(0)
+        slot = tl.load(idx_mapping_ptr + req_batch_idx).to(tl.int64)
+        if slot < 0 or slot >= max_num_reqs:
+            return
+        if not tl.load(enabled_ptr + slot):
+            return
+
+        p_len = tl.load(prompt_len_ptr + slot).to(tl.int64)
+        t_len = tl.load(total_len_ptr + slot).to(tl.int64)
+        stride64 = tl.full((), all_token_ids_stride, dtype=tl.int64)
+        if p_len < 0 or t_len < p_len or t_len > stride64:
+            return
+
+        out_len = (t_len - p_len).to(tl.int32)
+        cursor = tl.load(slot_cursor_ptr + slot)
+        if out_len <= cursor:
+            return
+
+        mask_val = tl.load(slot_active_mask_ptr + slot)
+        active = (mask_val & rule_bit_mask) != 0
+        qe = tl.load(slot_enter_state_ptr + slot)
+        qx = tl.load(slot_exit_state_ptr + slot)
+        qb = tl.load(slot_block_state_ptr + slot)
+
+        out_base = all_token_ids_ptr + slot * stride64 + p_len
+        for k in range(cursor, out_len):
+            tid = tl.load(out_base + k).to(tl.int32)
+            if tid >= 0 and tid < vocab_size:
+                b_start = tl.load(tok_offsets_ptr + tid)
+                b_end = tl.load(tok_offsets_ptr + tid + 1)
+                for b_idx in range(b_start, b_end):
+                    byte_val = tl.load(tok_bytes_ptr + b_idx).to(tl.int32)
+                    if not active:
+                        qe = tl.load(enter_delta_ptr + qe.to(tl.int64) * 256 + byte_val)
+                        if tl.load(enter_accept_ptr + qe) != 0:
+                            active = True
+                            qx = exit_start_text
+                            qb = block_start_text
+                    else:
+                        qx = tl.load(exit_delta_ptr + qx.to(tl.int64) * 256 + byte_val)
+                        qb = tl.load(block_delta_ptr + qb.to(tl.int64) * 256 + byte_val)
+                        if tl.load(exit_accept_ptr + qx) != 0:
+                            active = False
+                            qe = enter_start_text
+                            qb = block_start_text
+
+        new_mask = (mask_val | rule_bit_mask) if active else (mask_val & (~rule_bit_mask))
+        tl.store(slot_active_mask_ptr + slot, new_mask)
+        tl.store(slot_enter_state_ptr + slot, qe)
+        tl.store(slot_exit_state_ptr + slot, qx)
+        tl.store(slot_block_state_ptr + slot, qb)
+
+    @triton.jit
+    def _apply_conditional_rule_bitmask_kernel(
+        logits_ptr,
+        logits_row_stride,
+        row_block_states_ptr,
+        row_active_mask_ptr,
+        rule_bit_mask,
+        rule_ban_bits_ptr,
+        ban_bits_row_stride,
+        vocab_size,
+        num_words,
+        num_states,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """v0.6 zero-sync GPU conditional ban mask: skips row in O(1) when context bit is 0."""
+        row = tl.program_id(0).to(tl.int64)
+        blk = tl.program_id(1).to(tl.int64)
+
+        active_mask = tl.load(row_active_mask_ptr + row)
+        if (active_mask & rule_bit_mask) == 0:
+            return
+
+        q = tl.load(row_block_states_ptr + row)
+        if q < 0 or q >= num_states:
+            return
+
+        NUM_WORDS_BLK: tl.constexpr = BLOCK_SIZE // 32
+        w_start = blk * NUM_WORDS_BLK
+        w_offs = w_start + tl.arange(0, NUM_WORDS_BLK)
+        w_valid = w_offs < num_words
+
+        ban_row_ptr = rule_ban_bits_ptr + q.to(tl.int64) * ban_bits_row_stride
+        words = tl.load(ban_row_ptr + w_offs, mask=w_valid, other=0)
+        if tl.max(words != 0, axis=0) == 0:
+            return
+
+        t_offs = blk * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        t_valid = t_offs < vocab_size
+        t_words = tl.load(ban_row_ptr + (t_offs >> 5), mask=t_valid, other=0)
+        is_banned = ((t_words >> (t_offs & 31)) & 1) != 0
+
+        logit_ptrs = logits_ptr + row * logits_row_stride + t_offs
+        tl.store(logit_ptrs, float("-inf"), mask=t_valid & is_banned)
+
+    @triton.jit
+    def _force_eos_if_top1_banned_kernel(
+        logits_ptr,
+        logits_row_stride,
+        row_states_ptr,
+        gate_mask_ptr,
+        rule_bit_mask,
+        GATE_MODE: tl.constexpr,
+        ban_bits_ptr,
+        ban_bits_row_stride,
+        vocab_size,
+        num_states,
+        eos_token_id,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        """Force EOS on GPU when a row's greedy top-1 token is banned (v0.6 `action: force_eos`)."""
+        row = tl.program_id(0).to(tl.int64)
+        if GATE_MODE == 1:
+            if (tl.load(gate_mask_ptr + row) & rule_bit_mask) != 0:
+                return
+        if GATE_MODE == 2:
+            if (tl.load(gate_mask_ptr + row) & rule_bit_mask) == 0:
+                return
+        q = tl.load(row_states_ptr + row)
+        if q < 0 or q >= num_states or eos_token_id < 0 or eos_token_id >= vocab_size:
+            return
+
+        row_base = logits_ptr + row * tl.full((), logits_row_stride, dtype=tl.int64)
+        best_val = tl.full((), -float("inf"), dtype=tl.float32)
+        best_tid = tl.full((), -1, dtype=tl.int32)
+        for start in range(0, vocab_size, BLOCK_SIZE):
+            offs = start + tl.arange(0, BLOCK_SIZE)
+            valid = offs < vocab_size
+            vals = tl.load(row_base + offs, mask=valid, other=-float("inf"))
+            blk_max = tl.max(vals, axis=0)
+            if blk_max > best_val:
+                is_max = valid & (vals == blk_max)
+                cand_tid = tl.min(tl.where(is_max, offs, vocab_size), axis=0)
+                best_val = blk_max
+                best_tid = cand_tid.to(tl.int32)
+
+        if best_tid >= 0 and best_tid < vocab_size:
+            ban_row = ban_bits_ptr + q.to(tl.int64) * ban_bits_row_stride
+            word = tl.load(ban_row + (best_tid >> 5))
+            if ((word >> (best_tid & 31)) & 1) != 0:
+                for start in range(0, vocab_size, BLOCK_SIZE):
+                    offs = start + tl.arange(0, BLOCK_SIZE)
+                    tl.store(row_base + offs, -float("inf"), mask=offs < vocab_size)
+                tl.store(row_base + eos_token_id, 0.0)
+
 
 def advance_choreo_rule(
     guard: DeviceGuard,
@@ -764,6 +940,7 @@ def apply_entropy_circuit_breaker(
         float(guard.max_entropy_nats),
         int(guard.entropy_window),
         int(guard.entropy_min_tokens),
+        LOG_ONLY=bool(guard.log_only or guard.entropy_action == 2),
         BLOCK_SIZE=2048,
         num_warps=4,
     )
@@ -844,5 +1021,127 @@ def apply_soft_penalty(
         num_states,
         BLOCK_SIZE=128,
         num_warps=2,
+    )
+    return logits
+
+
+def advance_conditional_rule(
+    guard: DeviceGuard,
+    rule_idx: int,
+    slot_enter_state: torch.Tensor,
+    slot_exit_state: torch.Tensor,
+    slot_block_state: torch.Tensor,
+    slot_active_mask: torch.Tensor,
+    slot_cursor: torch.Tensor,
+    enabled_gpu: torch.Tensor,
+    idx_mapping: torch.Tensor,
+    all_token_ids: torch.Tensor,
+    prompt_len: torch.Tensor,
+    total_len: torch.Tensor,
+) -> None:
+    """Advance a single v0.6 context-gated `conditionals` rule across active slots on GPU."""
+    _require_triton()
+    num_reqs = int(idx_mapping.shape[0])
+    if num_reqs == 0:
+        return
+    rule = guard.conditional_rules[rule_idx]
+    _advance_conditional_rule_kernel[(num_reqs,)](
+        slot_enter_state,
+        slot_exit_state,
+        slot_block_state,
+        slot_active_mask,
+        slot_cursor,
+        enabled_gpu,
+        idx_mapping,
+        all_token_ids,
+        all_token_ids.stride(0),
+        prompt_len,
+        total_len,
+        guard.tok_offsets,
+        guard.tok_bytes,
+        rule.enter_delta,
+        rule.enter_accept,
+        rule.enter_start_text,
+        rule.exit_delta,
+        rule.exit_accept,
+        rule.exit_start_text,
+        rule.block_delta,
+        rule.block_start_text,
+        1 << int(rule_idx),
+        guard.vocab_size,
+        int(slot_active_mask.shape[0]),
+        num_warps=1,
+    )
+
+
+def apply_conditional_rule_mask(
+    logits: torch.Tensor,
+    row_block_states: torch.Tensor,
+    row_active_mask: torch.Tensor,
+    rule_idx: int,
+    rule_ban_bits: torch.Tensor,
+    vocab_size: int,
+    num_states: int,
+) -> torch.Tensor:
+    """Apply a single v0.6 `conditionals` rule ban mask on GPU when its context bit is 1."""
+    _require_triton()
+    num_rows = int(logits.shape[0])
+    if num_rows == 0:
+        return logits
+    v = min(int(logits.shape[1]), vocab_size)
+    num_words = int(rule_ban_bits.shape[1])
+    block_size = 4096
+    grid = (num_rows, triton.cdiv(v, block_size))
+    _apply_conditional_rule_bitmask_kernel[grid](
+        logits,
+        logits.stride(0),
+        row_block_states,
+        row_active_mask,
+        1 << int(rule_idx),
+        rule_ban_bits,
+        rule_ban_bits.stride(0),
+        v,
+        num_words,
+        num_states,
+        BLOCK_SIZE=block_size,
+        num_warps=4,
+    )
+    return logits
+
+
+def apply_force_eos_if_top1_banned(
+    logits: torch.Tensor,
+    row_states: torch.Tensor,
+    ban_bits: torch.Tensor,
+    vocab_size: int,
+    num_states: int,
+    eos_token_id: int,
+    *,
+    gate_mask: torch.Tensor | None = None,
+    rule_idx: int = -1,
+    gate_mode: int = 0,
+) -> torch.Tensor:
+    """Force EOS on GPU when top-1 token is banned (`gate_mode`: 0=base, 1=choreo, 2=cond)."""
+    _require_triton()
+    num_rows = int(logits.shape[0])
+    if num_rows == 0 or eos_token_id < 0:
+        return logits
+    v = min(int(logits.shape[1]), vocab_size)
+    gate_arg = gate_mask if gate_mask is not None else row_states
+    rule_bit = (1 << int(rule_idx)) if rule_idx >= 0 else 0
+    _force_eos_if_top1_banned_kernel[(num_rows,)](
+        logits,
+        logits.stride(0),
+        row_states,
+        gate_arg,
+        rule_bit,
+        gate_mode,
+        ban_bits,
+        ban_bits.stride(0),
+        v,
+        num_states,
+        eos_token_id,
+        BLOCK_SIZE=2048,
+        num_warps=4,
     )
     return logits

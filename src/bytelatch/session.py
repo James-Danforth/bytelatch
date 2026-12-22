@@ -520,6 +520,8 @@ class GuardSession:
 
         # GPU VRAM tensor -> zero-sync Triton kernels!
         dg = self._get_device_guard(logits_2d.device)
+        if self.log_only or dg.log_only:
+            return logits
         row_states_np = np.fromiter(
             (self._states[i] if i >= 0 else -1 for i in indices),
             dtype=np.int32,
@@ -528,18 +530,29 @@ class GuardSession:
         row_states_t = torch.from_numpy(row_states_np).to(logits_2d.device, non_blocking=True)
         from bytelatch.runtime import triton_kernels
 
-        triton_kernels.apply_ban_mask(logits_2d, row_states_t, dg)
-        if dg.soft_penalty > 0.0:
-            triton_kernels.apply_soft_penalty(
+        if dg.block_action == 1:  # force_eos
+            triton_kernels.apply_force_eos_if_top1_banned(
                 logits_2d,
                 row_states_t,
-                dg.soft_penalty,
-                dg.prefix_pen_offsets,
-                dg.prefix_pen_tids,
-                dg.prefix_pen_ratios,
+                dg.ban_bits,
                 dg.vocab_size,
                 dg.num_states,
+                dg.eos_token_id,
+                gate_mode=0,
             )
+        if dg.block_action != 2:  # not log_only
+            triton_kernels.apply_ban_mask(logits_2d, row_states_t, dg)
+            if dg.soft_penalty > 0.0:
+                triton_kernels.apply_soft_penalty(
+                    logits_2d,
+                    row_states_t,
+                    dg.soft_penalty,
+                    dg.prefix_pen_offsets,
+                    dg.prefix_pen_tids,
+                    dg.prefix_pen_ratios,
+                    dg.vocab_size,
+                    dg.num_states,
+                )
 
         if dg.choreo_rules:
             row_latches_np = np.fromiter(
@@ -549,6 +562,8 @@ class GuardSession:
             )
             row_latches_t = torch.from_numpy(row_latches_np).to(logits_2d.device, non_blocking=True)
             for r_idx, rule in enumerate(dg.choreo_rules):
+                if rule.action == 2:  # log_only
+                    continue
                 row_b_np = np.fromiter(
                     (
                         int(self._choreo_states[i].block_states[r_idx]) if i >= 0 else -1
@@ -558,6 +573,18 @@ class GuardSession:
                     count=b,
                 )
                 row_b_t = torch.from_numpy(row_b_np).to(logits_2d.device, non_blocking=True)
+                if rule.action == 1:  # force_eos
+                    triton_kernels.apply_force_eos_if_top1_banned(
+                        logits_2d,
+                        row_b_t,
+                        rule.block_ban_bits,
+                        dg.vocab_size,
+                        rule.block_num_states,
+                        dg.eos_token_id,
+                        gate_mask=row_latches_t,
+                        rule_idx=r_idx,
+                        gate_mode=1,
+                    )
                 triton_kernels.apply_choreo_rule_mask(
                     logits_2d,
                     row_b_t,
@@ -580,6 +607,47 @@ class GuardSession:
                         row_latches=row_latches_t,
                         rule_idx=r_idx,
                     )
+
+        if dg.conditional_rules:
+            row_active_np = np.fromiter(
+                (int(self._cond_states[i].active_mask) if i >= 0 else 0 for i in indices),
+                dtype=np.int32,
+                count=b,
+            )
+            row_active_t = torch.from_numpy(row_active_np).to(logits_2d.device, non_blocking=True)
+            for c_idx, crule in enumerate(dg.conditional_rules):
+                if crule.action == 2:  # log_only
+                    continue
+                row_cb_np = np.fromiter(
+                    (
+                        int(self._cond_states[i].block_states[c_idx]) if i >= 0 else -1
+                        for i in indices
+                    ),
+                    dtype=np.int32,
+                    count=b,
+                )
+                row_cb_t = torch.from_numpy(row_cb_np).to(logits_2d.device, non_blocking=True)
+                if crule.action == 1:  # force_eos
+                    triton_kernels.apply_force_eos_if_top1_banned(
+                        logits_2d,
+                        row_cb_t,
+                        crule.block_ban_bits,
+                        dg.vocab_size,
+                        crule.block_num_states,
+                        dg.eos_token_id,
+                        gate_mask=row_active_t,
+                        rule_idx=c_idx,
+                        gate_mode=2,
+                    )
+                triton_kernels.apply_conditional_rule_mask(
+                    logits_2d,
+                    row_cb_t,
+                    row_active_t,
+                    c_idx,
+                    crule.block_ban_bits,
+                    dg.vocab_size,
+                    crule.block_num_states,
+                )
 
         if dg.entropy_enabled:
             ent_ring, ent_head, ent_cnt, ent_seen, ent_last, ent_trips, ent_en = (

@@ -9,7 +9,7 @@ ByteLatch is a Rust-native, framework-abstracted byte-level logit circuit breake
 | Layer | Location | Responsibility |
 |---|---|---|
 | **Rust Native Core** | `crates/bytelatch_core/` | `guard.yml` parser/validator (`policy.rs` via safe pure-Rust `yaml-rust2`), bounded Thompson-NFA regex engine (`regex.rs`), curated protection packs (`packs.rs`), byte-DFA + Hopcroft minimizer (`dfa.rs`), streaming GGUF v2/v3 vocab reader (`gguf.rs`), parallel `rayon` bitmask & sparse prefix-depth penalty compiler (`compiler.rs`), `.lgb` v1 binary format (`lgb.rs`), Shannon entropy breaker (`entropy.rs`), 32-rule `require_prior` bit-latch engine (`choreography.rs`), 32-rule context-gated `conditionals` engine (`conditionals.rs`), `log_only` / recovery actions (`recovery.rs`), lock-free telemetry ring buffer (`telemetry.rs`), in-place `f32` masking (`engine.rs`), C ABI (`ffi.rs`), and standalone CLI (`main.rs`). |
-| **C99 Headers** | `csrc/include/bytelatch.h`, `bytelatch_llama.h` | Zero-dependency header-only `.lgb` v1 reader & `llama_sampler_i` hook for pure C/C++ `llama.cpp` (base `block:`, `require_prior` with `lg_unlock_rule()`, rolling Shannon `entropy`, and `log_only`). |
+| **C99 Headers** | `csrc/include/bytelatch.h`, `bytelatch_llama.h` | Zero-dependency header-only `.lgb` v1 reader & `llama_sampler_i` hook for pure C/C++ `llama.cpp` (full parity: `block`, `soft_penalty`, `require_prior` with `lg_unlock_rule()`, `conditionals`, `entropy`, `REC1`/`CHR2` recovery actions, and `log_only`). |
 | **Python Package** | `src/bytelatch/` | Thin `ctypes` wrapper (`_rust.py`), `pip`-installed CLI (`cli.py`), spec-to-guard generator (`init_gen.py`), log-based entropy calibrator (`calibrate.py`), multi-stream `GuardSession` (`session.py`), HF/vLLM/Tiktoken CSR extractor (`vocab.py`), async `SemanticHook` (`semantic.py`), background `TelemetryExporter` (`telemetry.py`), zero-sync GPU Triton kernels (`runtime/triton_kernels.py`), and framework adapters (`adapters/`). |
 
 **Design invariants:**
@@ -149,9 +149,9 @@ session.close()
    BYTELATCH_POLICY=guard.yml vllm serve <your-tuned-model> \
      --logits-processors bytelatch.adapters.vllm_proc:ByteLatchProcessor
    ```
-   `ByteLatchProcessor` runs v0.1 `block:`, v0.2 rolling Shannon entropy, v0.3 `require_prior` (`output`, `prompt_and_output`, and `external`), and v0.5 `soft_penalty` entirely in zero-host-sync GPU Triton kernels, with a background GPU telemetry bridge to `TelemetryExporter` and Prometheus counters. Unknown rule IDs in `extra_args["bytelatch_unlocked_rules"]` fail closed with `ValueError`.
-2. **Strands Agent in AgentCore Runtime:**
-   Point `OpenAIModel` at your SageMaker vLLM endpoint. After a verified tool succeeds in `AfterToolCallEvent`, pass unlocked `scope: external` rule IDs (and optional correlation audit IDs) via `extra_args`:
+   `ByteLatchProcessor` runs v0.1 `block:`, v0.2 rolling Shannon entropy, v0.3 `require_prior` (`output`, `prompt_and_output`, and `external`), v0.5 `soft_penalty`, and v0.6 `conditionals` / `log_only` / `REC1` recovery actions entirely in zero-host-sync GPU Triton kernels, with a background GPU telemetry bridge to `TelemetryExporter` and Prometheus counters. Unknown rule IDs in `extra_args["bytelatch_unlocked_rules"]` fail closed with `ValueError`.
+2. **Strands Agent in AgentCore Runtime (see `examples/sagemaker_strands/`):**
+   Point `OpenAIModel` at your SageMaker vLLM endpoint (zero `bytelatch` imports needed in the agent container). After a verified tool succeeds in `AfterToolCallEvent`, pass unlocked `scope: external` rule IDs (and optional correlation audit IDs) via `extra_args` / `extra_body`:
    ```python
    # Sent per request on turns after authenticate_user() succeeds:
    extra_body = {

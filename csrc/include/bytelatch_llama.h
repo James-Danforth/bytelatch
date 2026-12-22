@@ -87,14 +87,17 @@ static inline void lg_llama_sampler_apply(
             eos_idx = (ptrdiff_t)i;
         }
         if (id >= 0 && id < g->vocab_size) {
-            uint32_t word = row_bits[id >> 5];
             uint32_t r;
-            is_banned = ((word >> (id & 31)) & 1u) != 0u;
+            if (g->block_action != LG_ACTION_LOG_ONLY) {
+                uint32_t word = row_bits[id >> 5];
+                is_banned = ((word >> (id & 31)) & 1u) != 0u;
+            }
             if (!is_banned && g->num_choreo_rules > 0u) {
                 for (r = 0; r < g->num_choreo_rules && r < LG_MAX_CHOREO_RULES; ++r) {
-                    if (((ctx->stream.choreo_latches >> r) & 1u) == 0u) {
+                    const lg_choreo_rule_view_t *rule = &g->choreo_rules[r];
+                    if (rule->action != LG_ACTION_LOG_ONLY &&
+                        (((ctx->stream.choreo_latches >> r) & 1u) == 0u)) {
                         int32_t qb = ctx->stream.choreo_block_states[r];
-                        const lg_choreo_rule_view_t *rule = &g->choreo_rules[r];
                         if (qb >= 0 && qb < rule->block_num_states) {
                             uint32_t rword = rule->block_ban_bits[(size_t)qb * (size_t)g->num_words + (size_t)(id >> 5)];
                             if (((rword >> (id & 31)) & 1u) != 0u) {
@@ -102,6 +105,38 @@ static inline void lg_llama_sampler_apply(
                                 break;
                             }
                         }
+                    }
+                }
+            }
+            if (!is_banned && g->num_cond_rules > 0u) {
+                for (r = 0; r < g->num_cond_rules && r < LG_MAX_COND_RULES; ++r) {
+                    const lg_cond_rule_view_t *crule = &g->cond_rules[r];
+                    if (crule->action != LG_ACTION_LOG_ONLY &&
+                        (((ctx->stream.cond_active_mask >> r) & 1u) != 0u)) {
+                        int32_t qb = ctx->stream.cond_block_states[r];
+                        if (qb >= 0 && qb < crule->block_num_states) {
+                            uint32_t cword = crule->block_ban_bits[(size_t)qb * (size_t)g->num_words + (size_t)(id >> 5)];
+                            if (((cword >> (id & 31)) & 1u) != 0u) {
+                                is_banned = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!is_banned && g->soft_penalty > 0.0f && g->has_state_depths &&
+                g->block_action != LG_ACTION_LOG_ONLY && val > neg_inf) {
+                int32_t b_start = g->tok_offsets[id];
+                int32_t b_end = g->tok_offsets[id + 1];
+                if (b_start < b_end) {
+                    int32_t cur_q = q;
+                    int32_t idx;
+                    for (idx = b_start; idx < b_end; ++idx) {
+                        cur_q = g->delta[(size_t)cur_q * 256u + (size_t)g->tok_bytes[idx]];
+                    }
+                    if (g->state_depths[cur_q] > g->state_depths[q]) {
+                        cur_p->data[i].logit = val - g->soft_penalty * g->state_depths[cur_q];
+                        modified = true;
                     }
                 }
             }
@@ -224,7 +259,7 @@ static inline void lg_llama_sampler_apply(
                 ctx->stream.rolling_entropy_nats > g->max_entropy_nats) {
                 ctx->stream.entropy_tripped = true;
                 ctx->stream.entropy_trip_count++;
-                if (g->eos_token_id >= 0) {
+                if (g->entropy_action != LG_ACTION_LOG_ONLY && g->eos_token_id >= 0) {
                     if (eos_idx >= 0) {
                         for (i = 0; i < cur_p->size; ++i) {
                             cur_p->data[i].logit = neg_inf;
