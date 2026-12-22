@@ -19,7 +19,7 @@ from bytelatch.errors import (
 
 logging.getLogger("bytelatch").addHandler(logging.NullHandler())
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 __all__ = [
     "ByteLatchError",
