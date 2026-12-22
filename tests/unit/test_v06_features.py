@@ -289,7 +289,7 @@ conditionals:
     when_inside:
       enter: "<tool_call>"
       exit: "</tool_call>"
-    words: ["rm -rf"]
+    block: ["rm -rf"]
 """
     d_prose = explain_policy_yaml(yml, "Never run rm -rf /")
     assert d_prose["conditionals"] == [
